@@ -1,74 +1,102 @@
 # Audience Blur Compositor
-**演唱會客席模糊一鍵合成工具 / ライブ客席ぼかし合成ツール / Concert Fancam Audience Blur Tool**
 
-一款專為 4K 60fps 直拍影片設計的 Windows 本機桌面工具：整合 **SAM 2.1 AI 點選追蹤** 與 **FFmpeg + NVIDIA NVENC 高速合成**，一鍵完成「清晰偶像＋柔和客席模糊」，直接輸出 **X (Twitter) 4K 60fps** 與 **TikTok 1080p 60fps** 成品。
+**ライブ客席ぼかし合成ツール / 演唱會客席模糊一鍵合成工具 / Concert Fancam Audience Blur Tool**
 
----
-
-## ✨ 主要功能 / Features / 主な機能
-
-- **內建 AI 點選追蹤（SAM 2.1）**：直接於預覽畫面左鍵點選偶像（保留）、右鍵點選客席（排除），支援多位成員同時追蹤與雙向全片串流追蹤，**免安裝其他摳圖軟體**，也相容 Sammie-Roto 2 / DaVinci Magic Mask 匯出的黑白遮罩。
-- **高效 4K 60fps 客席模糊管線**：`maskedmerge` 原生 YUV 合成（零色偏、無色度滲色）、1/4 解析度奶油散景加速、遮罩羽化、擴張／收縮、客席微壓暗與飽和度調整。
-- **自動 HDR → Rec.709 SDR 色調映射**：自動偵測 iPhone / 相機直出 10-bit HLG / PQ / BT.2020 HDR 影片並套用 Hable 色調映射，避免輸出發灰。
-- **NVIDIA NVENC 一鍵雙輸出**：支援 X 4K60（H.264 / HEVC `hvc1`）、TikTok 1080p60，以及單次濾鏡 `split` 同步雙輸出，音軌自動無損 `copy` 或轉 AAC 320kbps。
-- **即時單幀預覽與 100% 檢視**：記憶體直讀零暫存檔，支援「成品 / 原片 / 遮罩疊加 / 純遮罩」切換與 100% 滾輪縮放檢視髮絲邊緣。
-- **多語言介面**：右上角即時切換 **繁體中文 / 日本語 / English**。
+[日本語](#日本語) | [繁體中文](#繁體中文) | [English](#english)
 
 ---
 
-## 💻 系統需求 / Requirements / 動作環境
+<a id="日本語"></a>
+## 🇯🇵 日本語
 
-- **作業系統**：Windows 10 / 11 (64-bit) 或 **macOS（Apple Silicon M1–M4 推薦）**
-- **Python**：3.10 – 3.13（Windows 安裝時請勾選 `Add python.exe to PATH`）
-- **硬體加速**：
-  - **Windows**：NVIDIA RTX 系列（CUDA AI 追蹤 + NVENC 硬體編碼）
-  - **macOS**：Apple Silicon M1/M2/M3/M4（Apple Metal MPS AI 加速 + VideoToolbox 硬體編碼，建議 16GB+ 記憶體）
-  - **無獨顯環境**：自動退回 CPU 軟體編碼（`libx264`）與 CPU 推論
-- **FFmpeg**：自動偵測系統 PATH / Homebrew，或直接將 `ffmpeg` 與 `ffprobe` 放進專案內的 `bin/` 資料夾（最優先使用）
+4K 60fps 縦動画（推しカメラ・ライブ撮影動画）向けのローカルデスクトップツールです。  
+**SAM 2.1 AI 人物追尾** と **FFmpeg ハードウェアエンコード（NVIDIA NVENC / Apple VideoToolbox）** を統合し、「クリアな人物＋自然な客席ボケ」をワンクリックで **X (Twitter) 4K 60fps**・**TikTok 1080p 60fps** 用に書き出せます。
 
----
+### ✨ 主な機能
+- **内蔵 AI クリック追尾（SAM 2.1）**：プレビュー画面上で左クリック（残す人物）・右クリック（除外する背景）を指定するだけで自動ロト追尾。複数メンバーの同時追尾や動画途中からの双方向追尾にも対応し、外部ロトソフト不要（既存の白黒アルファマスク動画の読み込みにも対応）。
+- **高速 4K 60fps 客席ぼかしパイプライン**：`maskedmerge` によるネイティブ YUV 合成（色ズレ・色滲み防止）、1/4 解像度ガウスぼかしによる自然なボケ味、境界フェザー、マスク拡張／収縮、背景トーンダウン・彩度調整に対応。
+- **自動 HDR → Rec.709 SDR トーンマッピング**：iPhone やカメラ直出しの 10-bit HLG / PQ / BT.2020 HDR 動画を自動検出し、Hable トーンマッピングで白飛び・白濁を防いで自然な Rec.709 に変換。
+- **ハードウェア加速＆SNS 同時書き出し**：Windows は **NVIDIA NVENC**、MacBook（Apple Silicon）は **Apple VideoToolbox** を自動選択（非対応環境では CPU 自動フォールバック）。X 4K60（H.264 / HEVC `hvc1`）と TikTok 1080p60 の同時 2 系統出力、音声の無劣化コピー（非互換時は AAC 320kbps 自動変換）に対応。
+- **リアルタイム単フレームプレビュー＆100% 細部確認**：一時ファイルを書かずにメモリ直読でプレビュー。「合成結果 / 元動画 / マスク重ね / マスクのみ」切替と 100% ズームで髪や輪郭の馴染みを確認可能。
+- **多言語 UI**：右上のメニューから **日本語 / 繁體中文 / English** を再起動なしで即時切替。
 
-## 🚀 安裝與啟動（繁體中文）
+### 💻 動作環境
+- **OS**：Windows 10 / 11 (64-bit) または macOS（Apple Silicon M1–M4 推奨）
+- **Python**：3.10 – 3.13（Windows はインストール時に `Add python.exe to PATH` をチェック）
+- **GPU（推奨）**：
+  - Windows：NVIDIA RTX シリーズ（CUDA AI 追尾 + NVENC）
+  - macOS：Apple Silicon M1/M2/M3/M4（Apple Metal MPS + VideoToolbox、メモリ 16GB 以上推奨）
+- **FFmpeg**：システム PATH / Homebrew から自動検出、またはプロジェクト内の `bin/` フォルダに `ffmpeg`・`ffprobe` を配置（最優先で使用）
 
-### Windows
-1. 下載並解壓縮本專案資料夾。
-2. 第一次使用雙擊 **`install.bat`**（自動建立 `.venv`、偵測 NVIDIA 顯卡並安裝 PySide6、PyTorch CUDA 與 SAM 2.1）。
-3. 安裝完成後，以後直接雙擊 **`start.bat`** 即可啟動！
-
-### macOS (MacBook)
-1. 下載並解壓縮本專案資料夾，在終端機切進專案目錄。
-2. 第一次使用執行：`chmod +x install_mac.sh start_mac.sh && ./install_mac.sh`（自動透過 Homebrew 確認 FFmpeg、建立 `.venv` 並安裝支援 Apple MPS 的 PyTorch）。
-3. 安裝完成後執行：`./start_mac.sh` 即可啟動！
-
-### 使用流程
-1. 拖入你的 **原片**（MP4 / MOV）。
-2. 點擊 **「🎯 啟用畫布點擊標記偶像」** → 左鍵點偶像（綠點 `+`）、右鍵點背景（紅點 `-`），即時預覽青綠色遮罩；多位成員可點 **`+ 成員`**。
-3. 按 **「✨ 開始 AI 追蹤並生成遮罩」**（首次使用該模型大小會自動從 HuggingFace 下載權重一次）。
-4. 追蹤完成後會自動載入遮罩並顯示模糊成品預覽，微調模糊強度／羽化／客席壓暗後，按 **「開始合成輸出」** 即可完成！
-
----
-
-## 🚀 インストール＆使い方（日本語）
-
-- **Windows**：初回のみ `install.bat` をダブルクリック → 次回以降は `start.bat` で起動。
-- **macOS (Apple Silicon 推奨)**：ターミナルで `chmod +x install_mac.sh start_mac.sh && ./install_mac.sh` → 次回以降は `./start_mac.sh` で起動（VideoToolbox + Apple MPS 自動対応）。
+### 🚀 インストール＆使い方
+- **Windows**：フォルダを展開 → 初回のみ **`install.bat`** をダブルクリック → 次回以降は **`start.bat`** で起動。
+- **macOS**：ターミナルで `chmod +x install_mac.sh start_mac.sh && ./install_mac.sh` → 次回以降は **`./start_mac.sh`** で起動。
 - 起動後、右上の言語メニューで **「日本語」** に切り替えられます。
-- 元動画をドロップ → **「キャンバスで推しをクリック指定」** で人物をクリック → **「AI 追尾＆マスク自動生成」** → ぼかし量を調整して **「合成・書き出し開始」**！
+
+1. 右側に **元動画**（MP4 / MOV / MKV）をドラッグ＆ドロップ。
+2. **「🎯 画面で人物をクリック指定」** をオンにし、左のプレビューで人物を左クリック（緑 `+`）、背景を右クリック（赤 `-`）して即時マスクを確認（複数人は **`+ 追加`**）。
+3. **「✨ AI 追尾＆マスク自動生成」** をクリック（初回のみ選択した SAM 2.1 モデルを自動ダウンロード）。
+4. 追尾完了後に合成プレビューが自動表示されるので、ぼかし強度・フェザー・背景トーンダウンを調整して **「合成・書き出し開始」**！
+
+### ❓ トラブルシューティング
+- **「NVENC ドライバ不一致」と表示される場合**：PATH 上の最新 FFmpeg が新しい NVIDIA ドライバを要求しています。ドライバを更新するか、互換性のある `ffmpeg.exe` / `ffprobe.exe` を `bin/` フォルダへ配置（または右上の **⚙ FFmpeg 設定** から指定）してください。
 
 ---
 
-## 🚀 Quick Start (English)
+<a id="繁體中文"></a>
+## 🇹🇼 繁體中文
 
-- **Windows**: Double-click `install.bat` once, then launch anytime with `start.bat`.
-- **macOS (Apple Silicon recommended)**: Run `chmod +x install_mac.sh start_mac.sh && ./install_mac.sh`, then launch with `./start_mac.sh` (auto VideoToolbox + Apple MPS).
-- Switch to **English** in the top-right language selector.
-- Drop your source video → enable **Click-to-Mark Subject** → left-click idol(s) / right-click background → **Start AI Tracking** → adjust blur/feather/dimming → **Start Render**.
+一款專為 4K 60fps 直拍影片設計的本機桌面工具：整合 **SAM 2.1 AI 人物追蹤** 與 **FFmpeg 硬體加速編碼（NVIDIA NVENC / Apple VideoToolbox）**，一鍵完成「清晰主角＋柔和客席模糊」，直接輸出 **X (Twitter) 4K 60fps** 與 **TikTok 1080p 60fps** 成品。
+
+### ✨ 主要功能
+- **內建 AI 點選追蹤（SAM 2.1）**：於預覽畫面左鍵點選人物（保留）、右鍵點選背景（排除），支援多位人物同時追蹤與雙向全片串流追蹤，免開外部摳圖軟體，亦相容既有黑白遮罩影片。
+- **高效 4K 60fps 客席模糊管線**：`maskedmerge` 原生 YUV 合成（零色偏、無色度滲色）、1/4 解析度奶油散景加速、遮罩羽化、擴張／收縮、背景微壓暗與飽和度調整。
+- **自動 HDR → Rec.709 SDR 色調映射**：自動偵測 iPhone / 相機直出 10-bit HLG / PQ / BT.2020 HDR 影片並套用 Hable 色調映射，避免輸出發灰。
+- **跨平台硬體編碼與一鍵雙輸出**：Windows 自動使用 **NVIDIA NVENC**、macOS 自動使用 **Apple VideoToolbox**（無硬體加速時自動退回 CPU）；支援 X 4K60（H.264 / HEVC `hvc1`）與 TikTok 1080p60 單次濾鏡同步雙輸出，音軌自動無損複製或轉 AAC 320kbps。
+- **即時單幀預覽與 100% 檢視**：記憶體直讀零暫存檔，支援「成品 / 原片 / 遮罩疊加 / 純遮罩」切換與 100% 滾輪縮放檢視髮絲邊緣。
+- **三語即時切換**：右上角免重開切換 **繁體中文 / 日本語 / English**。
+
+### 💻 系統需求
+- **作業系統**：Windows 10 / 11 (64-bit) 或 macOS（Apple Silicon M1–M4 推薦）
+- **Python**：3.10 – 3.13（Windows 安裝時請勾選 `Add python.exe to PATH`）
+- **硬體加速**：Windows 推薦 NVIDIA RTX（CUDA + NVENC）；macOS 推薦 Apple Silicon（MPS + VideoToolbox，16GB+ 記憶體）
+- **FFmpeg**：自動偵測 PATH / Homebrew，或放入專案 `bin/` 資料夾（最優先）
+
+### 🚀 安裝與使用
+- **Windows**：解壓縮 → 第一次雙擊 **`install.bat`** → 以後雙擊 **`start.bat`** 啟動。
+- **macOS**：終端機執行 `chmod +x install_mac.sh start_mac.sh && ./install_mac.sh` → 以後執行 **`./start_mac.sh`** 啟動。
+
+1. 拖入 **原始影片**（MP4 / MOV / MKV）。
+2. 點擊 **「🎯 點擊畫布標記人物」** → 左鍵點人物（綠 `+`）、右鍵點背景（紅 `-`）即時看青綠色遮罩；多位人物可點 **`+ 新增`**。
+3. 按 **「✨ 開始 AI 追蹤並生成遮罩」**（首次使用該模型大小會自動下載權重）。
+4. 追蹤完成自動載入成品預覽，微調模糊／羽化／壓暗後按 **「開始合成輸出」** 即可！
 
 ---
 
-## ❓ 常見問題 / Troubleshooting
+<a id="english"></a>
+## 🇺🇸 English
 
-- **出現「NVENC 驅動版本不符」提示**：
-  代表系統 PATH 中的新版 FFmpeg 要求較新的 NVIDIA 驅動。請更新 NVIDIA 顯卡驅動，或將相容版本的 `ffmpeg.exe` 與 `ffprobe.exe` 放入本專案的 `bin\` 資料夾（或在右上角「⚙ FFmpeg 設定」手動指定路徑）。
-- **第一次點擊 AI 追蹤會稍等幾秒**：
-  首次選用某個 SAM 2.1 模型大小時，會自動從 HuggingFace 下載權重並快取於本機，之後就會秒開。
+A lightweight desktop tool for 4K 60fps vertical concert fancams, combining **SAM 2.1 interactive AI tracking** with **FFmpeg hardware encoding (NVIDIA NVENC / Apple VideoToolbox)** to produce crisp subjects with creamy blurred audiences — ready for **X (Twitter) 4K 60fps** and **TikTok 1080p 60fps**.
+
+### ✨ Features
+- **Built-in SAM 2.1 Click-to-Track**: Left-click subjects to keep, right-click background to exclude. Supports multi-subject tracking and bidirectional streaming inference (no massive temp JPEG folders), while also accepting external B&W alpha matte videos.
+- **Fast 4K 60fps Compositing Pipeline**: Native YUV `maskedmerge` (zero chroma bleed), 1/4-res Gaussian bokeh upscaling, smooth mask feathering, expand/erode, background dimming & saturation control.
+- **Auto HDR → Rec.709 SDR Tone Mapping**: Automatically detects 10-bit HLG / PQ / BT.2020 HDR footage from phones/cameras and applies Hable tone mapping so exports never look washed out.
+- **Cross-Platform Hardware Encoding & Dual Export**: Auto-selects **NVIDIA NVENC** on Windows, **Apple VideoToolbox** on macOS, or CPU fallback. One-click dual export for X 4K60 (H.264 / HEVC `hvc1`) and TikTok 1080p60 with lossless audio copy (or auto AAC 320kbps fallback).
+- **Live Frame Preview & 100% Detail Inspection**: Zero-disk pipe preview with Composite / Source / Mask Overlay / Mask Only views and 100% zoom/pan for hair-edge inspection.
+- **Multilingual UI**: Instant switching between **Japanese / Traditional Chinese / English**.
+
+### 💻 Requirements
+- **OS**: Windows 10 / 11 (64-bit) or macOS (Apple Silicon M1–M4 recommended)
+- **Python**: 3.10 – 3.13 (`Add python.exe to PATH` on Windows)
+- **GPU (Recommended)**: NVIDIA RTX (CUDA + NVENC) on Windows, or Apple Silicon (MPS + VideoToolbox, 16GB+ RAM) on macOS
+- **FFmpeg**: Auto-detected from PATH / Homebrew, or drop `ffmpeg` + `ffprobe` into `bin/` (highest priority)
+
+### 🚀 Quick Start
+- **Windows**: Extract → double-click **`install.bat`** once → launch anytime with **`start.bat`**.
+- **macOS**: Run `chmod +x install_mac.sh start_mac.sh && ./install_mac.sh` → launch anytime with **`./start_mac.sh`**.
+
+1. Drop your source video (MP4 / MOV / MKV).
+2. Enable **Click Canvas to Mark Subject** → left-click subject(s) (`+`) / right-click background (`-`) to preview the live mask.
+3. Click **Start AI Tracking & Generate Matte** (downloads the selected SAM 2.1 weights on first use).
+4. Fine-tune blur, feather, and dimming in the live composite preview, then click **Start Render**.
