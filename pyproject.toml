@@ -1,0 +1,24 @@
+[project]
+name = "audience-blur-compositor"
+version = "0.1.0"
+description = "One-click concert fancam audience blur compositor powered by FFmpeg + NVIDIA NVENC"
+requires-python = ">=3.10"
+dependencies = [
+    "PySide6>=6.8.0",
+]
+
+[project.optional-dependencies]
+ai = [
+    "transformers>=4.51.0",
+    "accelerate>=1.0.0",
+    "pillow>=10.0.0",
+    "numpy>=1.26.0",
+    "huggingface_hub>=0.25.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

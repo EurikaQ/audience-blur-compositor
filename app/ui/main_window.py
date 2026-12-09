@@ -1,0 +1,937 @@
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import List, Optional
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QImage
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.config.i18n import SUPPORTED_LANGUAGES, set_language, tr
+from app.config.settings import AppSettings, load_settings, save_settings
+from app.core.ai_tracker import check_ai_environment
+from app.core.ai_worker import AiTrackingController
+from app.core.command_builder import (
+    build_preview_command,
+    build_render_command,
+    build_source_frame_command,
+    resolve_output_specs,
+)
+from app.core.ffmpeg_env import FFmpegEnvironment, detect_ffmpeg_environment
+from app.core.preview_engine import PreviewEngine
+from app.core.prober import probe_media
+from app.core.render_runner import RenderRunner
+from app.core.validator import ValidationMessage, validate_pair
+from app.models.media_info import MediaInfo, format_duration
+from app.models.project_params import PreviewMode, VisualParams
+from app.models.render_job import RenderProgress
+from app.models.tracking import TrackPoint
+from app.ui.widgets.ai_track_panel import AiTrackPanel
+from app.ui.widgets.drop_zone import FileDropCard
+from app.ui.widgets.export_panel import ExportPanel
+from app.ui.widgets.log_drawer import LogDrawer
+from app.ui.widgets.param_panel import ParamPanel
+from app.ui.widgets.preview_canvas import PreviewCanvas
+
+
+class _SettingsDialog(QDialog):
+    def __init__(self, settings: AppSettings, env: FFmpegEnvironment, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("FFmpeg 路徑與環境設定")
+        self.setMinimumWidth(520)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        nv_status = (
+            f"H.264={'可用' if env.has_h264_nvenc else '無'} / "
+            f"HEVC={'可用' if env.has_hevc_nvenc else '無'}"
+            if env.nvenc_runtime_ok
+            else f"執行異常：{env.nvenc_error or '未偵測到可用 NVENC'}"
+        )
+        info_lbl = QLabel(
+            f"目前偵測：{env.version_line or '未偵測到 FFmpeg'}\n"
+            f"NVENC：{nv_status}"
+        )
+        info_lbl.setObjectName("MutedText")
+        info_lbl.setWordWrap(True)
+        layout.addWidget(info_lbl)
+
+        self._ffmpeg_edit = QLineEdit(settings.ffmpeg_path)
+        self._ffmpeg_edit.setPlaceholderText(env.ffmpeg_path or "留空自動偵測系統 PATH")
+        ff_row = QHBoxLayout()
+        ff_row.addWidget(QLabel("ffmpeg.exe:"))
+        ff_row.addWidget(self._ffmpeg_edit, 1)
+        ff_btn = QPushButton("瀏覽...")
+        ff_btn.clicked.connect(lambda: self._pick_exe(self._ffmpeg_edit, "ffmpeg.exe"))
+        ff_row.addWidget(ff_btn)
+        layout.addLayout(ff_row)
+
+        self._ffprobe_edit = QLineEdit(settings.ffprobe_path)
+        self._ffprobe_edit.setPlaceholderText(env.ffprobe_path or "留空自動偵測系統 PATH")
+        fp_row = QHBoxLayout()
+        fp_row.addWidget(QLabel("ffprobe.exe:"))
+        fp_row.addWidget(self._ffprobe_edit, 1)
+        fp_btn = QPushButton("瀏覽...")
+        fp_btn.clicked.connect(lambda: self._pick_exe(self._ffprobe_edit, "ffprobe.exe"))
+        fp_row.addWidget(fp_btn)
+        layout.addLayout(fp_row)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _pick_exe(self, target: QLineEdit, name: str) -> None:
+        flt = "執行檔 (*.exe);;所有檔案 (*.*)" if sys.platform == "win32" else "All Files (*)"
+        path, _ = QFileDialog.getOpenFileName(self, f"選取 {name}", target.text(), flt)
+        if path:
+            target.setText(path)
+
+    def get_paths(self) -> tuple[str, str]:
+        return self._ffmpeg_edit.text().strip(), self._ffprobe_edit.text().strip()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self._settings: AppSettings = load_settings()
+        set_language(self._settings.language)
+        self.setWindowTitle(tr("window_title"))
+        self.resize(1320, 860)
+        self.setMinimumSize(1024, 680)
+        self._env: FFmpegEnvironment = detect_ffmpeg_environment(
+            self._settings.ffmpeg_path, self._settings.ffprobe_path
+        )
+        self._source_info: Optional[MediaInfo] = None
+        self._mask_info: Optional[MediaInfo] = None
+        self._preview_mode: PreviewMode = PreviewMode.COMPOSITE
+        self._last_output_paths: List[Path] = []
+        self._track_points: List[TrackPoint] = []
+        self._ai_tracking_active: bool = False
+
+        self._preview_engine = PreviewEngine(self)
+        self._preview_engine.preview_started.connect(self._on_preview_started)
+        self._preview_engine.preview_ready.connect(self._on_preview_ready)
+        self._preview_engine.preview_failed.connect(self._on_preview_failed)
+
+        self._ai_controller = AiTrackingController(self)
+        self._ai_controller.status_changed.connect(self._on_ai_status)
+        self._ai_controller.single_mask_ready.connect(self._on_ai_single_mask_ready)
+        self._ai_controller.single_mask_failed.connect(self._on_ai_single_mask_failed)
+        self._ai_controller.track_progress.connect(self._on_ai_track_progress)
+        self._ai_controller.track_finished.connect(self._on_ai_track_finished)
+        self._ai_controller.track_cancelled.connect(self._on_ai_track_cancelled)
+        self._ai_controller.track_failed.connect(self._on_ai_track_failed)
+
+        self._render_runner = RenderRunner(self)
+        self._render_runner.started.connect(self._on_render_started)
+        self._render_runner.progress_updated.connect(self._on_render_progress)
+        self._render_runner.log_line.connect(self._on_render_log)
+        self._render_runner.finished_ok.connect(self._on_render_finished_ok)
+        self._render_runner.finished_cancelled.connect(self._on_render_cancelled)
+        self._render_runner.finished_error.connect(self._on_render_error)
+
+        self._preview_debounce = QTimer(self)
+        self._preview_debounce.setSingleShot(True)
+        self._preview_debounce.setInterval(260)
+        self._preview_debounce.timeout.connect(self._trigger_preview_now)
+
+        self._build_ui()
+        self._apply_saved_settings()
+        self._refresh_env_badge()
+        ai_ok, ai_msg = check_ai_environment()
+        self._ai_panel.set_ai_availability(ai_ok, ai_msg)
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        self.setCentralWidget(root)
+        root_layout = QVBoxLayout(root)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        # Top bar
+        top_bar = QFrame()
+        top_bar.setObjectName("TopBar")
+        top_bar.setFixedHeight(48)
+        top_layout = QHBoxLayout(top_bar)
+        top_layout.setContentsMargins(16, 0, 16, 0)
+
+        app_title = QLabel("Audience Blur Compositor")
+        app_title.setStyleSheet("font-size: 15px; font-weight: 700; color: #f8fafc; background: transparent;")
+        self._subtitle_lbl = QLabel(tr("app_subtitle"))
+        self._subtitle_lbl.setObjectName("MutedText")
+
+        self._env_pill = QLabel("...")
+
+        self._lang_combo = QComboBox()
+        self._lang_combo.setFixedHeight(30)
+        self._lang_combo.setFixedWidth(104)
+        for code, name in SUPPORTED_LANGUAGES:
+            self._lang_combo.addItem(name, code)
+        idx = self._lang_combo.findData(self._settings.language)
+        if idx >= 0:
+            self._lang_combo.setCurrentIndex(idx)
+        self._lang_combo.currentIndexChanged.connect(self._on_language_changed)
+
+        self._settings_btn = QPushButton(tr("btn_settings"))
+        self._settings_btn.setFixedHeight(30)
+        self._settings_btn.clicked.connect(self._open_settings)
+
+        top_layout.addWidget(app_title)
+        top_layout.addSpacing(8)
+        top_layout.addWidget(self._subtitle_lbl)
+        top_layout.addStretch()
+        top_layout.addWidget(self._env_pill)
+        top_layout.addSpacing(8)
+        top_layout.addWidget(self._lang_combo)
+        top_layout.addSpacing(6)
+        top_layout.addWidget(self._settings_btn)
+        root_layout.addWidget(top_bar)
+
+        # Main splitter: Left preview (58%) / Right controls (42%)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(6)
+        root_layout.addWidget(splitter, 1)
+
+        # --- Left pane: Preview & Timeline ---
+        left_pane = QWidget()
+        left_layout = QVBoxLayout(left_pane)
+        left_layout.setContentsMargins(12, 12, 6, 12)
+        left_layout.setSpacing(8)
+
+        # Preview toolbar
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(6)
+
+        self._mode_group = QButtonGroup(self)
+        self._mode_group.setExclusive(True)
+        self._mode_buttons: List[tuple[QPushButton, str]] = []
+        mode_defs = [
+            ("mode_composite", PreviewMode.COMPOSITE),
+            ("mode_source", PreviewMode.SOURCE),
+            ("mode_mask_overlay", PreviewMode.MASK_OVERLAY),
+            ("mode_mask_only", PreviewMode.MASK_ONLY),
+        ]
+        for idx, (key, mode) in enumerate(mode_defs):
+            btn = QPushButton(tr(key))
+            btn.setObjectName("SegButton")
+            btn.setCheckable(True)
+            if idx == 0:
+                btn.setChecked(True)
+            btn.clicked.connect(lambda _c, m=mode: self._set_preview_mode(m))
+            self._mode_group.addButton(btn)
+            self._mode_buttons.append((btn, key))
+            toolbar.addWidget(btn)
+
+        toolbar.addStretch()
+
+        self._fit_btn = QPushButton(tr("btn_fit"))
+        self._fit_btn.setObjectName("SegButton")
+        self._fit_btn.setCheckable(True)
+        self._fit_btn.setChecked(True)
+        self._fit_btn.clicked.connect(self._on_fit_clicked)
+
+        self._zoom100_btn = QPushButton(tr("btn_zoom100"))
+        self._zoom100_btn.setObjectName("SegButton")
+        self._zoom100_btn.setCheckable(True)
+        self._zoom100_btn.setToolTip(tr("tip_zoom100"))
+        self._zoom100_btn.clicked.connect(self._on_zoom100_clicked)
+
+        self._zoom_group = QButtonGroup(self)
+        self._zoom_group.setExclusive(True)
+        self._zoom_group.addButton(self._fit_btn)
+        self._zoom_group.addButton(self._zoom100_btn)
+
+        toolbar.addWidget(self._fit_btn)
+        toolbar.addWidget(self._zoom100_btn)
+        left_layout.addLayout(toolbar)
+
+        self._canvas = PreviewCanvas()
+        self._canvas.zoom_mode_changed.connect(self._on_canvas_zoom_changed)
+        self._canvas.point_clicked.connect(self._on_canvas_point_clicked)
+        left_layout.addWidget(self._canvas, 1)
+
+        # Timeline bar
+        timeline_card = QFrame()
+        timeline_card.setObjectName("SectionCard")
+        tl_layout = QVBoxLayout(timeline_card)
+        tl_layout.setContentsMargins(10, 8, 10, 8)
+        tl_layout.setSpacing(6)
+
+        slider_row = QHBoxLayout()
+        self._time_cur_lbl = QLabel("00:00.00")
+        self._time_cur_lbl.setFixedWidth(68)
+        self._time_cur_lbl.setStyleSheet("font-family: Consolas, monospace; background: transparent;")
+        self._timeline_slider = QSlider(Qt.Orientation.Horizontal)
+        self._timeline_slider.setRange(0, 1000)
+        self._timeline_slider.setEnabled(False)
+        self._timeline_slider.valueChanged.connect(self._on_timeline_moved)
+        self._time_dur_lbl = QLabel("00:00.00")
+        self._time_dur_lbl.setFixedWidth(68)
+        self._time_dur_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._time_dur_lbl.setStyleSheet("font-family: Consolas, monospace; color: #9a9aa8; background: transparent;")
+
+        slider_row.addWidget(self._time_cur_lbl)
+        slider_row.addWidget(self._timeline_slider, 1)
+        slider_row.addWidget(self._time_dur_lbl)
+        tl_layout.addLayout(slider_row)
+
+        ctrl_row = QHBoxLayout()
+        self._step_back_btn = QPushButton("-1s")
+        self._step_back_btn.setFixedWidth(48)
+        self._step_back_btn.setEnabled(False)
+        self._step_back_btn.clicked.connect(lambda: self._step_timeline(-1.0))
+
+        self._step_fwd_btn = QPushButton("+1s")
+        self._step_fwd_btn.setFixedWidth(48)
+        self._step_fwd_btn.setEnabled(False)
+        self._step_fwd_btn.clicked.connect(lambda: self._step_timeline(1.0))
+
+        self._refresh_btn = QPushButton(tr("btn_refresh_preview"))
+        self._refresh_btn.setEnabled(False)
+        self._refresh_btn.clicked.connect(self._trigger_preview_now)
+
+        self._auto_preview_chk = QCheckBox(tr("chk_auto_preview"))
+        self._auto_preview_chk.setChecked(True)
+
+        self._preview_info_lbl = QLabel("")
+        self._preview_info_lbl.setObjectName("MutedText")
+
+        ctrl_row.addWidget(self._step_back_btn)
+        ctrl_row.addWidget(self._step_fwd_btn)
+        ctrl_row.addSpacing(8)
+        ctrl_row.addWidget(self._refresh_btn)
+        ctrl_row.addWidget(self._auto_preview_chk)
+        ctrl_row.addStretch()
+        ctrl_row.addWidget(self._preview_info_lbl)
+        tl_layout.addLayout(ctrl_row)
+
+        left_layout.addWidget(timeline_card)
+        splitter.addWidget(left_pane)
+
+        # --- Right pane: Scrollable Controls ---
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        right_container = QWidget()
+        right_layout = QVBoxLayout(right_container)
+        right_layout.setContentsMargins(6, 12, 12, 12)
+        right_layout.setSpacing(10)
+
+        # 1. File input section
+        input_card = QFrame()
+        input_card.setObjectName("SectionCard")
+        in_layout = QVBoxLayout(input_card)
+        in_layout.setContentsMargins(12, 10, 12, 10)
+        in_layout.setSpacing(8)
+
+        self._in_title_lbl = QLabel(tr("sec1_title"))
+        self._in_title_lbl.setObjectName("SectionTitle")
+        in_layout.addWidget(self._in_title_lbl)
+
+        self._source_card = FileDropCard(tr("src_title"), tr("src_hint"))
+        self._source_card.file_selected.connect(self._load_source_file)
+
+        self._mask_card = FileDropCard(tr("mask_title"), tr("mask_hint"))
+        self._mask_card.file_selected.connect(self._load_mask_file)
+
+        in_layout.addWidget(self._source_card)
+        in_layout.addWidget(self._mask_card)
+
+        self._banner_layout = QVBoxLayout()
+        self._banner_layout.setSpacing(4)
+        in_layout.addLayout(self._banner_layout)
+
+        right_layout.addWidget(input_card)
+
+        # 1.5 Built-in SAM 2.1 AI Tracking panel
+        self._ai_panel = AiTrackPanel()
+        self._ai_panel.mark_mode_toggled.connect(self._on_mark_mode_toggled)
+        self._ai_panel.undo_point_requested.connect(self._undo_last_point)
+        self._ai_panel.clear_points_requested.connect(self._clear_all_points)
+        self._ai_panel.start_tracking_requested.connect(self._start_ai_tracking)
+        self._ai_panel.cancel_tracking_requested.connect(self._ai_controller.cancel_tracking)
+        right_layout.addWidget(self._ai_panel)
+
+        # 2. Visual parameters
+        self._param_panel = ParamPanel()
+        self._param_panel.params_changed.connect(self._on_visual_params_changed)
+        right_layout.addWidget(self._param_panel)
+
+        # 3. Export settings & progress
+        self._export_panel = ExportPanel()
+        self._export_panel.export_params_changed.connect(self._update_command_preview)
+        self._export_panel.start_render_requested.connect(self._start_render)
+        self._export_panel.cancel_render_requested.connect(self._render_runner.cancel)
+        self._export_panel.open_output_dir_requested.connect(self._open_output_dir)
+        right_layout.addWidget(self._export_panel)
+
+        # 4. Collapsible log drawer
+        self._log_drawer = LogDrawer()
+        right_layout.addWidget(self._log_drawer)
+
+        right_layout.addStretch()
+        scroll.setWidget(right_container)
+        splitter.addWidget(scroll)
+        splitter.setSizes([740, 560])
+
+    def _apply_saved_settings(self) -> None:
+        self._auto_preview_chk.setChecked(self._settings.auto_preview)
+        self._param_panel.set_params(
+            VisualParams(
+                blur_strength=self._settings.blur_strength,
+                mask_feather=self._settings.mask_feather,
+                mask_expand=self._settings.mask_expand,
+                bg_dimming=self._settings.bg_dimming,
+                bg_saturation=self._settings.bg_saturation,
+            )
+        )
+        if self._settings.last_output_dir:
+            self._export_panel.set_output_dir(self._settings.last_output_dir)
+
+    def _save_current_settings(self) -> None:
+        vp = self._param_panel.get_params()
+        ep = self._export_panel.get_params()
+        self._settings.auto_preview = self._auto_preview_chk.isChecked()
+        self._settings.blur_strength = vp.blur_strength
+        self._settings.mask_feather = vp.mask_feather
+        self._settings.mask_expand = vp.mask_expand
+        self._settings.bg_dimming = vp.bg_dimming
+        self._settings.bg_saturation = vp.bg_saturation
+        if ep.output_dir:
+            self._settings.last_output_dir = ep.output_dir
+        save_settings(self._settings)
+
+    def closeEvent(self, event) -> None:
+        if self._render_runner.is_running:
+            reply = QMessageBox.question(
+                self,
+                "算圖進行中",
+                "目前正在進行影片合成，確定要取消並關閉程式嗎？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            self._render_runner.cancel()
+        self._preview_engine.cancel()
+        self._ai_controller.shutdown()
+        self._save_current_settings()
+        super().closeEvent(event)
+
+    def _on_language_changed(self) -> None:
+        lang = str(self._lang_combo.currentData() or "zh_TW")
+        set_language(lang)
+        self._settings.language = lang
+        save_settings(self._settings)
+        self.retranslate_ui()
+
+    def retranslate_ui(self) -> None:
+        self.setWindowTitle(tr("window_title"))
+        self._subtitle_lbl.setText(tr("app_subtitle"))
+        self._settings_btn.setText(tr("btn_settings"))
+        for btn, key in self._mode_buttons:
+            btn.setText(tr(key))
+        self._fit_btn.setText(tr("btn_fit"))
+        self._zoom100_btn.setText(tr("btn_zoom100"))
+        self._zoom100_btn.setToolTip(tr("tip_zoom100"))
+        self._refresh_btn.setText(tr("btn_refresh_preview"))
+        self._auto_preview_chk.setText(tr("chk_auto_preview"))
+        self._in_title_lbl.setText(tr("sec1_title"))
+        self._source_card.set_texts(tr("src_title"), tr("src_hint"))
+        self._mask_card.set_texts(tr("mask_title"), tr("mask_hint"))
+        self._canvas.retranslate_ui()
+        self._ai_panel.retranslate_ui()
+        self._param_panel.retranslate_ui()
+        self._export_panel.retranslate_ui()
+        self._log_drawer.retranslate_ui()
+        self._refresh_env_badge()
+
+    def _refresh_env_badge(self) -> None:
+        if self._env.is_ready and self._env.has_nvenc:
+            self._env_pill.setObjectName("StatusPillOk")
+            self._env_pill.setText(tr("pill_ready"))
+            self._env_pill.setToolTip(f"{self._env.version_line}\n{self._env.ffmpeg_path}")
+        elif self._env.is_ready and self._env.has_videotoolbox:
+            self._env_pill.setObjectName("StatusPillOk")
+            self._env_pill.setText(tr("pill_ready_vt"))
+            self._env_pill.setToolTip(f"{self._env.version_line}\n{self._env.ffmpeg_path}")
+        elif self._env.is_ready and self._env.nvenc_error:
+            self._env_pill.setObjectName("StatusPillWarn")
+            self._env_pill.setText(tr("pill_nvenc_mismatch"))
+            self._env_pill.setToolTip(
+                f"{self._env.version_line}\n{self._env.ffmpeg_path}\n\n{self._env.nvenc_error}"
+            )
+        elif self._env.is_ready:
+            self._env_pill.setObjectName("StatusPillWarn")
+            self._env_pill.setText(tr("pill_no_nvenc"))
+            self._env_pill.setToolTip(f"{self._env.version_line}\n{self._env.ffmpeg_path}")
+        else:
+            self._env_pill.setObjectName("StatusPillErr")
+            self._env_pill.setText(tr("pill_not_ready"))
+            self._env_pill.setToolTip(self._env.error)
+
+        self._env_pill.style().unpolish(self._env_pill)
+        self._env_pill.style().polish(self._env_pill)
+        self._update_ready_state()
+
+    def _open_settings(self) -> None:
+        dlg = _SettingsDialog(self._settings, self._env, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            ff, fp = dlg.get_paths()
+            self._settings.ffmpeg_path = ff
+            self._settings.ffprobe_path = fp
+            save_settings(self._settings)
+            self._env = detect_ffmpeg_environment(ff, fp)
+            self._refresh_env_badge()
+
+    def _load_source_file(self, path: str) -> None:
+        if not self._env.ffprobe_path:
+            QMessageBox.warning(self, "找不到 ffprobe", self._env.error or "請先設定 ffprobe 路徑。")
+            return
+        try:
+            info = probe_media(self._env.ffprobe_path, path)
+        except Exception as exc:
+            QMessageBox.critical(self, "讀取原片失敗", str(exc))
+            return
+
+        self._source_info = info
+        self._source_card.set_media_info(info)
+        self._track_points.clear()
+        self._canvas.set_frame_points([])
+        self._canvas.set_ai_mask_grayscale(None)
+        self._ai_panel.set_has_source(True)
+        self._sync_points_ui()
+
+        # Configure timeline to source duration
+        dur_ms = max(1, int(round(info.duration * 1000)))
+        self._timeline_slider.blockSignals(True)
+        self._timeline_slider.setRange(0, dur_ms)
+        # Jump to 10% into the clip so initial preview isn't a black fade-in frame
+        self._timeline_slider.setValue(min(dur_ms // 10, dur_ms))
+        self._timeline_slider.blockSignals(False)
+        self._timeline_slider.setEnabled(True)
+        self._step_back_btn.setEnabled(True)
+        self._step_fwd_btn.setEnabled(True)
+        self._time_dur_lbl.setText(format_duration(info.duration))
+        self._time_cur_lbl.setText(format_duration(self._current_timestamp()))
+
+        self._refresh_validation()
+        self._update_ready_state()
+        self._schedule_preview(immediate=True)
+
+    def _load_mask_file(self, path: str) -> None:
+        if not self._env.ffprobe_path:
+            QMessageBox.warning(self, "找不到 ffprobe", self._env.error or "請先設定 ffprobe 路徑。")
+            return
+        try:
+            info = probe_media(self._env.ffprobe_path, path)
+        except Exception as exc:
+            QMessageBox.critical(self, "讀取遮罩失敗", str(exc))
+            return
+
+        self._mask_info = info
+        self._mask_card.set_media_info(info)
+        self._refresh_validation()
+        self._update_ready_state()
+        self._schedule_preview(immediate=True)
+
+    def _refresh_validation(self) -> None:
+        while self._banner_layout.count():
+            item = self._banner_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        if self._source_info is None or self._mask_info is None:
+            return
+
+        msgs: List[ValidationMessage] = validate_pair(self._source_info, self._mask_info)
+        for msg in msgs:
+            lbl = QLabel(("⚠ " if msg.level == "warning" else "ℹ ") + msg.text)
+            lbl.setObjectName("BannerWarn" if msg.level == "warning" else "BannerInfo")
+            lbl.setWordWrap(True)
+            self._banner_layout.addWidget(lbl)
+
+    def _update_ready_state(self) -> None:
+        can_preview = self._env.is_ready and self._source_info is not None
+        ready = (
+            self._env.is_ready
+            and self._source_info is not None
+            and self._mask_info is not None
+            and not self._render_runner.is_running
+            and not self._ai_tracking_active
+        )
+        self._refresh_btn.setEnabled(can_preview)
+        self._export_panel.set_can_start(ready)
+        self._update_command_preview()
+
+    def _update_command_preview(self) -> None:
+        if not self._env.ffmpeg_path or not self._source_info or not self._mask_info:
+            self._export_panel.set_output_preview([])
+            self._log_drawer.set_command_preview("")
+            return
+        vp = self._param_panel.get_params()
+        ep = self._export_panel.get_params()
+        cmd, out_paths = build_render_command(
+            self._env.ffmpeg_path,
+            self._source_info,
+            self._mask_info,
+            vp,
+            ep,
+            hw_backend=self._env.hw_backend,
+        )
+        self._export_panel.set_output_preview(out_paths)
+        self._log_drawer.set_command_preview(subprocess.list2cmdline(cmd))
+
+    def _current_timestamp(self) -> float:
+        return self._timeline_slider.value() / 1000.0
+
+    def _current_frame_idx(self) -> int:
+        if self._source_info is None:
+            return 0
+        fps = self._source_info.video.fps if self._source_info.video.fps > 0 else 60.0
+        idx = int(round(self._current_timestamp() * fps))
+        if self._source_info.video.frame_count > 0:
+            return max(0, min(idx, self._source_info.video.frame_count - 1))
+        return max(0, idx)
+
+    def _on_timeline_moved(self, _val: int) -> None:
+        self._time_cur_lbl.setText(format_duration(self._current_timestamp()))
+        self._canvas.set_ai_mask_grayscale(None)
+        self._sync_points_ui()
+        self._schedule_preview()
+
+    def _step_timeline(self, delta_sec: float) -> None:
+        new_ms = int(round((self._current_timestamp() + delta_sec) * 1000))
+        new_ms = max(0, min(self._timeline_slider.maximum(), new_ms))
+        self._timeline_slider.setValue(new_ms)
+
+    def _set_preview_mode(self, mode: PreviewMode) -> None:
+        self._preview_mode = mode
+        self._schedule_preview(immediate=True)
+
+    def _on_fit_clicked(self) -> None:
+        self._canvas.set_fit_mode()
+
+    def _on_zoom100_clicked(self) -> None:
+        self._canvas.set_actual_size_mode()
+
+    def _on_canvas_zoom_changed(self, is_zoomed: bool) -> None:
+        self._zoom100_btn.blockSignals(True)
+        self._fit_btn.blockSignals(True)
+        self._zoom100_btn.setChecked(is_zoomed)
+        self._fit_btn.setChecked(not is_zoomed)
+        self._zoom100_btn.blockSignals(False)
+        self._fit_btn.blockSignals(False)
+        # Upgrade preview image to native 4K when zooming in for crisp hair-edge inspection
+        if is_zoomed:
+            self._schedule_preview(immediate=True)
+
+    def _on_visual_params_changed(self) -> None:
+        self._update_command_preview()
+        self._schedule_preview()
+
+    def _schedule_preview(self, immediate: bool = False) -> None:
+        if not self._env.ffmpeg_path or not self._source_info:
+            return
+        if not immediate and not self._auto_preview_chk.isChecked():
+            return
+        if immediate:
+            self._preview_debounce.stop()
+            self._trigger_preview_now()
+        else:
+            self._preview_debounce.start()
+
+    def _trigger_preview_now(self) -> None:
+        if not self._env.ffmpeg_path or not self._source_info:
+            return
+        # When in AI mark mode OR when no matte is loaded yet, render clean source frame
+        if self._ai_panel.is_mark_mode() or self._mask_info is None:
+            max_edge = 1280 if self._ai_panel.is_mark_mode() else (1600 if self._canvas.is_fit_mode else 0)
+            cmd = build_source_frame_command(
+                ffmpeg_path=self._env.ffmpeg_path,
+                source_info=self._source_info,
+                timestamp_sec=self._current_timestamp(),
+                max_preview_edge=max_edge,
+                hdr_tonemap=self._param_panel.get_params().hdr_tonemap,
+            )
+            self._preview_engine.request_preview(cmd)
+            return
+
+        # Fast 1600px max-edge in Fit mode; full native 4K in 100% inspection mode
+        max_edge = 1600 if self._canvas.is_fit_mode else 0
+        cmd = build_preview_command(
+            ffmpeg_path=self._env.ffmpeg_path,
+            source_info=self._source_info,
+            mask_info=self._mask_info,
+            visual_params=self._param_panel.get_params(),
+            timestamp_sec=self._current_timestamp(),
+            mode=self._preview_mode,
+            max_preview_edge=max_edge,
+        )
+        self._preview_engine.request_preview(cmd)
+
+    def _on_preview_started(self) -> None:
+        self._preview_info_lbl.setText("正在產生預覽...")
+
+    def _on_preview_ready(self, image: QImage, elapsed_ms: float) -> None:
+        res_note = f"{image.width()}×{image.height()}"
+        self._canvas.set_image(image, badge_text=f"{res_note} · {elapsed_ms:.0f} ms")
+        self._preview_info_lbl.setText(f"預覽耗時 {elapsed_ms:.0f} ms")
+        # If in mark mode and current frame already has points, refresh SAM 2.1 overlay
+        if self._ai_panel.is_mark_mode():
+            f_idx = self._current_frame_idx()
+            pts = [p for p in self._track_points if p.frame_idx == f_idx]
+            if pts:
+                self._ai_controller.predict_frame(
+                    image, pts, f_idx, self._ai_panel.selected_model_size()
+                )
+
+    def _on_preview_failed(self, err: str) -> None:
+        self._preview_info_lbl.setText("預覽失敗")
+        self._log_drawer.append_log(f"[預覽錯誤] {err}")
+
+    # --- Built-in SAM 2.1 AI Tracking ---
+
+    def _on_mark_mode_toggled(self, enabled: bool) -> None:
+        self._canvas.set_mark_mode(enabled)
+        if not enabled:
+            self._canvas.set_ai_mask_grayscale(None)
+        self._sync_points_ui()
+        self._schedule_preview(immediate=True)
+
+    def _on_canvas_point_clicked(self, x_norm: float, y_norm: float, label: int) -> None:
+        if not self._source_info or self._ai_tracking_active:
+            return
+        f_idx = self._current_frame_idx()
+        obj_id = self._ai_panel.active_object_id()
+        self._track_points.append(
+            TrackPoint(
+                frame_idx=f_idx,
+                obj_id=obj_id,
+                x_norm=x_norm,
+                y_norm=y_norm,
+                label=label,
+            )
+        )
+        self._sync_points_ui()
+        self._request_ai_single_mask()
+
+    def _undo_last_point(self) -> None:
+        if not self._track_points:
+            return
+        self._track_points.pop()
+        self._sync_points_ui()
+        self._request_ai_single_mask()
+
+    def _clear_all_points(self) -> None:
+        self._track_points.clear()
+        self._canvas.set_ai_mask_grayscale(None)
+        self._sync_points_ui()
+
+    def _sync_points_ui(self) -> None:
+        cur_f = self._current_frame_idx()
+        cur_pts = [p for p in self._track_points if p.frame_idx == cur_f]
+        self._canvas.set_frame_points(cur_pts)
+        num_objs = len({p.obj_id for p in self._track_points})
+        num_frames = len({p.frame_idx for p in self._track_points})
+        self._ai_panel.update_points_summary(len(self._track_points), num_objs, num_frames)
+
+    def _request_ai_single_mask(self) -> None:
+        img = self._canvas.current_image
+        if img is None or img.isNull():
+            return
+        cur_f = self._current_frame_idx()
+        cur_pts = [p for p in self._track_points if p.frame_idx == cur_f]
+        if not cur_pts:
+            self._canvas.set_ai_mask_grayscale(None)
+            return
+        self._ai_panel.set_status_message("SAM 2.1 即時計算遮罩中...")
+        self._ai_controller.predict_frame(
+            img, cur_pts, cur_f, self._ai_panel.selected_model_size()
+        )
+
+    def _on_ai_status(self, msg: str) -> None:
+        self._ai_panel.set_status_message(msg)
+        self._log_drawer.append_log(f"[AI] {msg}")
+
+    def _on_ai_single_mask_ready(self, mask_qimg: QImage, frame_idx: int) -> None:
+        if frame_idx == self._current_frame_idx() and self._ai_panel.is_mark_mode():
+            self._canvas.set_ai_mask_grayscale(mask_qimg)
+            self._ai_panel.set_status_message("✓ 已更新即時遮罩（可繼續補點，或直接開始全片追蹤）")
+
+    def _on_ai_single_mask_failed(self, err: str) -> None:
+        self._ai_panel.set_status_message(f"AI 預覽失敗：{err}")
+        self._log_drawer.append_log(f"[AI 預覽錯誤] {err}")
+
+    def _start_ai_tracking(self) -> None:
+        if not self._env.ffmpeg_path or not self._source_info or not self._track_points:
+            return
+        ep = self._export_panel.get_params()
+        out_dir = Path(ep.output_dir) if ep.output_dir else self._source_info.path.parent
+        matte_path = out_dir / f"{self._source_info.path.stem}_sam2_matte.mp4"
+
+        self._ai_tracking_active = True
+        self._ai_panel.set_running(True)
+        self._update_ready_state()
+        self._log_drawer.append_log(
+            f"=== 開始 SAM 2.1 AI 全片追蹤 → {matte_path.name} ==="
+        )
+        self._ai_controller.start_tracking(
+            ffmpeg_path=self._env.ffmpeg_path,
+            source_info=self._source_info,
+            points=list(self._track_points),
+            output_matte_path=matte_path,
+            model_size=self._ai_panel.selected_model_size(),
+            hw_backend=self._env.hw_backend,
+        )
+
+    def _on_ai_track_progress(self, done: int, total: int, fps: float, msg: str) -> None:
+        self._ai_panel.update_progress(done, total, fps, msg)
+
+    def _on_ai_track_finished(self, matte_path_str: str) -> None:
+        self._ai_tracking_active = False
+        self._ai_panel.set_running(False)
+        self._ai_panel.set_mark_mode(False)
+        self._ai_panel.set_status_message(f"✓ 遮罩已生成並自動載入：{Path(matte_path_str).name}")
+        self._log_drawer.append_log(f"=== AI 遮罩生成完成：{matte_path_str} ===")
+        # Automatically load generated matte and switch to Composite preview
+        self._preview_mode = PreviewMode.COMPOSITE
+        buttons = self._mode_group.buttons()
+        if buttons:
+            buttons[0].setChecked(True)
+        self._load_mask_file(matte_path_str)
+
+    def _on_ai_track_cancelled(self) -> None:
+        self._ai_tracking_active = False
+        self._ai_panel.set_running(False)
+        self._ai_panel.set_status_message("已取消 AI 追蹤")
+        self._update_ready_state()
+
+    def _on_ai_track_failed(self, err: str) -> None:
+        self._ai_tracking_active = False
+        self._ai_panel.set_running(False)
+        self._ai_panel.set_status_message("✕ AI 追蹤失敗（請展開日誌檢視）")
+        self._log_drawer.append_log(f"[AI 追蹤失敗] {err}")
+        self._log_drawer.set_expanded(True)
+        self._update_ready_state()
+        QMessageBox.critical(self, "AI 追蹤失敗", err)
+
+    def _start_render(self) -> None:
+        if not self._env.ffmpeg_path or not self._source_info or not self._mask_info:
+            return
+
+        vp = self._param_panel.get_params()
+        ep = self._export_panel.get_params()
+        targets = resolve_output_specs(self._source_info, ep)
+
+        # Ensure output directory exists
+        for _, out_path in targets:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        existing = [p for _, p in targets if p.exists()]
+        if existing:
+            names = "\n".join(p.name for p in existing)
+            reply = QMessageBox.question(
+                self,
+                "檔案已存在",
+                f"以下輸出檔案已存在，是否覆蓋？\n\n{names}",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        cmd, out_paths = build_render_command(
+            self._env.ffmpeg_path,
+            self._source_info,
+            self._mask_info,
+            vp,
+            ep,
+            hw_backend=self._env.hw_backend,
+        )
+        self._last_output_paths = out_paths
+        self._log_drawer.clear_log()
+        self._log_drawer.set_command_preview(subprocess.list2cmdline(cmd))
+        self._log_drawer.append_log("=== 開始合成算圖 ===")
+        self._save_current_settings()
+
+        total_duration = min(
+            d for d in (self._source_info.duration, self._mask_info.duration) if d > 0
+        ) if (self._source_info.duration > 0 or self._mask_info.duration > 0) else 0.0
+        total_frames = min(
+            f for f in (self._source_info.video.frame_count, self._mask_info.video.frame_count) if f > 0
+        ) if (self._source_info.video.frame_count > 0 or self._mask_info.video.frame_count > 0) else 0
+
+        self._render_runner.start_render(cmd, out_paths, total_frames, total_duration)
+
+    def _on_render_started(self) -> None:
+        self._export_panel.set_running(True)
+
+    def _on_render_progress(self, prog: RenderProgress) -> None:
+        self._export_panel.update_progress(prog)
+
+    def _on_render_log(self, line: str) -> None:
+        self._log_drawer.append_log(line)
+
+    def _on_render_finished_ok(self, out_paths: List[Path], elapsed_sec: float) -> None:
+        self._export_panel.set_running(False)
+        self._update_ready_state()
+        names = " / ".join(p.name for p in out_paths)
+        self._export_panel.set_finished_status(
+            f"✓ 合成完成（耗時 {format_duration(elapsed_sec)}）：{names}",
+            enable_open_dir=True,
+        )
+        self._log_drawer.append_log(f"=== 算圖完成，總耗時 {elapsed_sec:.2f} 秒 ===")
+
+    def _on_render_cancelled(self) -> None:
+        self._export_panel.set_running(False)
+        self._update_ready_state()
+        self._export_panel.set_finished_status("已取消算圖")
+
+    def _on_render_error(self, message: str) -> None:
+        self._export_panel.set_running(False)
+        self._update_ready_state()
+        self._export_panel.set_finished_status("✕ 算圖失敗（請展開下方日誌檢視詳情）")
+        self._log_drawer.set_expanded(True)
+        QMessageBox.critical(self, "算圖失敗", message)
+
+    def _open_output_dir(self) -> None:
+        if not self._last_output_paths:
+            return
+        first = self._last_output_paths[0]
+        if sys.platform == "win32":
+            if first.exists():
+                subprocess.Popen(["explorer", "/select,", str(first)])
+            elif first.parent.exists():
+                os.startfile(str(first.parent))
+        elif sys.platform == "darwin":
+            if first.exists():
+                subprocess.Popen(["open", "-R", str(first)])
+            elif first.parent.exists():
+                subprocess.Popen(["open", str(first.parent)])
+        else:
+            target = first.parent if first.parent.exists() else first
+            subprocess.Popen(["xdg-open", str(target)])
