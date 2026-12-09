@@ -8,29 +8,30 @@ from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 from PIL import Image
 
+from app.config.i18n import tr
 from app.core.filter_builder import build_hdr_to_sdr_chain
 from app.models.media_info import MediaInfo
 from app.models.tracking import Sam2ModelSize, TrackPoint
 
 
 def check_ai_environment() -> Tuple[bool, str]:
-    """Check if PyTorch + CUDA + Transformers SAM 2.1 are available."""
+    """Check if PyTorch + CUDA/MPS + Transformers SAM 2.1 are available."""
     try:
         import torch
     except ImportError:
-        return False, "尚未安裝 PyTorch（無法使用內建 AI 追蹤）"
+        return False, tr("ai_no_torch")
 
     try:
         from transformers import Sam2VideoModel, Sam2VideoProcessor  # noqa: F401
     except ImportError:
-        return False, "尚未安裝支援 SAM 2.1 的 transformers 套件"
+        return False, tr("ai_no_transformers")
 
     if torch.cuda.is_available():
         gpu_name = torch.cuda.get_device_name(0)
-        return True, f"CUDA 就緒 ({gpu_name})"
+        return True, tr("ai_cuda_ready", gpu=gpu_name)
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        return True, "Apple MPS GPU 就緒"
-    return True, "CPU 模式（未偵測到 GPU，速度較慢）"
+        return True, tr("ai_mps_ready")
+    return True, tr("ai_cpu_mode")
 
 
 def compute_work_size(src_w: int, src_h: int, max_edge: int = 1024) -> Tuple[int, int]:
@@ -160,7 +161,7 @@ class Sam2TrackerEngine:
             self._dtype = torch.float32
 
         if status_cb:
-            status_cb(f"正在載入 {model_size.name} 模型（首次使用會自動下載權重）...")
+            status_cb(tr("ai_loading_model", name=model_size.name))
 
         self._processor = Sam2VideoProcessor.from_pretrained(model_id)
         self._model = Sam2VideoModel.from_pretrained(model_id).to(
@@ -170,7 +171,7 @@ class Sam2TrackerEngine:
         self._loaded_model_id = model_id
 
         if status_cb:
-            status_cb(f"模型已載入至 {self._device.upper()}")
+            status_cb(tr("ai_loaded_device", dev=self._device.upper()))
 
     def predict_single_frame(
         self,
@@ -376,7 +377,7 @@ class Sam2TrackerEngine:
                     img.save(buf, format="JPEG", quality=92)
                     pre_frames_jpeg.append(buf.getvalue())
                     if progress_cb and (f_idx % 15 == 0):
-                        progress_cb(0, total_frames, 0.0, f"讀取前置影格 {f_idx}/{anchor_frame}...")
+                        progress_cb(0, total_frames, 0.0, tr("ai_prog_read_pre", cur=f_idx, tot=anchor_frame))
                 else:
                     anchor_img = img
 
@@ -410,7 +411,7 @@ class Sam2TrackerEngine:
                             processed,
                             total_frames,
                             processed / elapsed,
-                            f"反向追蹤前置影格 {processed}/{total_frames}",
+                            tr("ai_prog_bwd", cur=processed, tot=total_frames),
                         )
 
                 del bwd_session
@@ -467,7 +468,7 @@ class Sam2TrackerEngine:
                         min(processed, total_frames),
                         total_frames,
                         processed / elapsed,
-                        f"AI 追蹤中 {processed}/{total_frames} 幀",
+                        tr("ai_prog_fwd", cur=processed, tot=total_frames),
                     )
 
             del fwd_session

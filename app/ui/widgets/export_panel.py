@@ -129,7 +129,7 @@ class ExportPanel(QFrame):
         self._dir_edit = QLineEdit()
         self._dir_edit.textChanged.connect(lambda _t: self.export_params_changed.emit())
         self._browse_btn = QPushButton()
-        self._browse_btn.setFixedWidth(74)
+        self._browse_btn.setFixedWidth(84)
         self._browse_btn.clicked.connect(self._browse_dir)
         dir_row.addWidget(self._dir_lbl)
         dir_row.addWidget(self._dir_edit, 1)
@@ -274,18 +274,18 @@ class ExportPanel(QFrame):
         self._name_edit.setEnabled(not running)
         if running:
             self._progress_bar.setValue(0)
-            self._telemetry_lbl.setText("正在初始化 NVENC 與濾鏡管線...")
+            self._telemetry_lbl.setText(tr("status_init_nvenc"))
 
     def update_progress(self, prog: RenderProgress) -> None:
         self._progress_bar.setValue(int(round(prog.progress_ratio * 1000)))
         eta_str = format_duration(prog.eta_sec) if prog.eta_sec is not None else "--:--"
         frame_part = (
-            f"{prog.frame}/{prog.total_frames} 幀"
+            tr("prog_frames_of", cur=prog.frame, tot=prog.total_frames)
             if prog.total_frames > 0
-            else f"{prog.frame} 幀"
+            else tr("prog_frames", cur=prog.frame)
         )
         self._telemetry_lbl.setText(
-            f"{frame_part} · {prog.fps:.1f} fps · {prog.speed:.2f}x · 預估剩餘 {eta_str}"
+            f"{frame_part} · {prog.fps:.1f} fps · {prog.speed:.2f}x · {tr('prog_eta', eta=eta_str)}"
         )
 
     def set_finished_status(self, message: str, enable_open_dir: bool = False) -> None:

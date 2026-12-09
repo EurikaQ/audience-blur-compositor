@@ -74,7 +74,7 @@ class AiTrackPanel(QFrame):
         self._add_obj_btn.clicked.connect(self._add_object)
 
         self._undo_btn = QPushButton()
-        self._undo_btn.setFixedWidth(54)
+        self._undo_btn.setFixedWidth(62)
         self._undo_btn.clicked.connect(self.undo_point_requested.emit)
 
         self._clear_btn = QPushButton()
@@ -222,7 +222,9 @@ class AiTrackPanel(QFrame):
         self._progress_bar.setValue(int(round(ratio * 1000)))
         if fps > 0.1 and done < total:
             eta = (total - done) / fps
-            self._track_msg_lbl.setText(f"{msg} · {fps:.1f} fps · 預估剩餘 {format_duration(eta)}")
+            self._track_msg_lbl.setText(
+                f"{msg} · {fps:.1f} fps · {tr('prog_eta', eta=format_duration(eta))}"
+            )
         else:
             self._track_msg_lbl.setText(msg)
 

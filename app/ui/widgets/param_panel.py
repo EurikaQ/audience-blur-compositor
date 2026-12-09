@@ -42,7 +42,7 @@ class _SliderRow(QWidget):
         layout.setSpacing(8)
 
         self._label = QLabel(label)
-        self._label.setFixedWidth(124)
+        self._label.setFixedWidth(144)
         self._label.setStyleSheet("background: transparent;")
         if tooltip:
             self._label.setToolTip(tooltip)

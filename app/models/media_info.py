@@ -2,6 +2,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from app.config.i18n import tr
+
 
 @dataclass(frozen=True)
 class VideoStreamInfo:
@@ -34,14 +36,14 @@ class VideoStreamInfo:
     @property
     def orientation_label(self) -> str:
         if self.effective_height > self.effective_width:
-            return "直向"
+            return tr("media_portrait")
         if self.effective_width > self.effective_height:
-            return "橫向"
-        return "方形"
+            return tr("media_landscape")
+        return tr("media_square")
 
     @property
     def resolution_label(self) -> str:
-        rot_note = f" (旋轉{self.rotation}°)" if self.rotation else ""
+        rot_note = tr("media_rot", deg=self.rotation) if self.rotation else ""
         return f"{self.effective_width}×{self.effective_height} {self.orientation_label}{rot_note}"
 
     @property
@@ -94,12 +96,13 @@ class MediaInfo:
         audio_txt = (
             f"{self.audio.codec_name.upper()} {self.audio.channels}ch"
             if self.audio
-            else "無音軌"
+            else tr("media_no_audio")
         )
         hdr_part = f" · {v.hdr_label}" if v.is_hdr else ""
+        frames_txt = tr("media_frames", n=v.frame_count)
         return (
             f"{v.resolution_label}{hdr_part} · {v.fps:.2f} fps · "
-            f"{format_duration(self.duration)} ({v.frame_count} 幀) · {audio_txt}"
+            f"{format_duration(self.duration)} ({frames_txt}) · {audio_txt}"
         )
 
 

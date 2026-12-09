@@ -57,43 +57,50 @@ from app.ui.widgets.preview_canvas import PreviewCanvas
 class _SettingsDialog(QDialog):
     def __init__(self, settings: AppSettings, env: FFmpegEnvironment, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("FFmpeg 路徑與環境設定")
+        self.setWindowTitle(tr("dlg_settings_title"))
         self.setMinimumWidth(520)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
 
-        nv_status = (
-            f"H.264={'可用' if env.has_h264_nvenc else '無'} / "
-            f"HEVC={'可用' if env.has_hevc_nvenc else '無'}"
-            if env.nvenc_runtime_ok
-            else f"執行異常：{env.nvenc_error or '未偵測到可用 NVENC'}"
-        )
+        if env.has_nvenc:
+            nv_status = tr(
+                "dlg_nv_ok",
+                h264=tr("dlg_yes") if env.has_h264_nvenc else tr("dlg_no"),
+                hevc=tr("dlg_yes") if env.has_hevc_nvenc else tr("dlg_no"),
+            )
+        elif env.has_videotoolbox:
+            nv_status = tr("dlg_vt_ok")
+        else:
+            nv_status = tr("dlg_nv_err", err=env.nvenc_error or tr("dlg_no"))
         info_lbl = QLabel(
-            f"目前偵測：{env.version_line or '未偵測到 FFmpeg'}\n"
-            f"NVENC：{nv_status}"
+            tr(
+                "dlg_detected",
+                ver=env.version_line or tr("dlg_not_detected"),
+                nv=nv_status,
+            )
         )
         info_lbl.setObjectName("MutedText")
         info_lbl.setWordWrap(True)
         layout.addWidget(info_lbl)
 
         self._ffmpeg_edit = QLineEdit(settings.ffmpeg_path)
-        self._ffmpeg_edit.setPlaceholderText(env.ffmpeg_path or "留空自動偵測系統 PATH")
+        self._ffmpeg_edit.setPlaceholderText(env.ffmpeg_path or tr("dlg_placeholder_auto"))
         ff_row = QHBoxLayout()
-        ff_row.addWidget(QLabel("ffmpeg.exe:"))
+        ff_row.addWidget(QLabel("ffmpeg:"))
         ff_row.addWidget(self._ffmpeg_edit, 1)
-        ff_btn = QPushButton("瀏覽...")
-        ff_btn.clicked.connect(lambda: self._pick_exe(self._ffmpeg_edit, "ffmpeg.exe"))
+        ff_btn = QPushButton(tr("dlg_browse"))
+        ff_btn.clicked.connect(lambda: self._pick_exe(self._ffmpeg_edit, "ffmpeg"))
         ff_row.addWidget(ff_btn)
         layout.addLayout(ff_row)
 
         self._ffprobe_edit = QLineEdit(settings.ffprobe_path)
-        self._ffprobe_edit.setPlaceholderText(env.ffprobe_path or "留空自動偵測系統 PATH")
+        self._ffprobe_edit.setPlaceholderText(env.ffprobe_path or tr("dlg_placeholder_auto"))
         fp_row = QHBoxLayout()
-        fp_row.addWidget(QLabel("ffprobe.exe:"))
+        fp_row.addWidget(QLabel("ffprobe:"))
         fp_row.addWidget(self._ffprobe_edit, 1)
-        fp_btn = QPushButton("瀏覽...")
-        fp_btn.clicked.connect(lambda: self._pick_exe(self._ffprobe_edit, "ffprobe.exe"))
+        fp_btn = QPushButton(tr("dlg_browse"))
+        fp_btn.clicked.connect(lambda: self._pick_exe(self._ffprobe_edit, "ffprobe"))
         fp_row.addWidget(fp_btn)
         layout.addLayout(fp_row)
 
@@ -462,6 +469,12 @@ class MainWindow(QMainWindow):
         self._in_title_lbl.setText(tr("sec1_title"))
         self._source_card.set_texts(tr("src_title"), tr("src_hint"))
         self._mask_card.set_texts(tr("mask_title"), tr("mask_hint"))
+        if self._source_info is not None:
+            self._source_card.set_media_info(self._source_info)
+        if self._mask_info is not None:
+            self._mask_card.set_media_info(self._mask_info)
+        self._refresh_validation()
+        self._ai_panel.set_ai_availability(*check_ai_environment())
         self._canvas.retranslate_ui()
         self._ai_panel.retranslate_ui()
         self._param_panel.retranslate_ui()
@@ -695,12 +708,12 @@ class MainWindow(QMainWindow):
         self._preview_engine.request_preview(cmd)
 
     def _on_preview_started(self) -> None:
-        self._preview_info_lbl.setText("正在產生預覽...")
+        self._preview_info_lbl.setText(tr("preview_rendering"))
 
     def _on_preview_ready(self, image: QImage, elapsed_ms: float) -> None:
         res_note = f"{image.width()}×{image.height()}"
         self._canvas.set_image(image, badge_text=f"{res_note} · {elapsed_ms:.0f} ms")
-        self._preview_info_lbl.setText(f"預覽耗時 {elapsed_ms:.0f} ms")
+        self._preview_info_lbl.setText(tr("preview_elapsed", ms=elapsed_ms))
         # If in mark mode and current frame already has points, refresh SAM 2.1 overlay
         if self._ai_panel.is_mark_mode():
             f_idx = self._current_frame_idx()
@@ -711,8 +724,8 @@ class MainWindow(QMainWindow):
                 )
 
     def _on_preview_failed(self, err: str) -> None:
-        self._preview_info_lbl.setText("預覽失敗")
-        self._log_drawer.append_log(f"[預覽錯誤] {err}")
+        self._preview_info_lbl.setText(tr("preview_failed"))
+        self._log_drawer.append_log(f"[Preview Error] {err}")
 
     # --- Built-in SAM 2.1 AI Tracking ---
 
@@ -769,7 +782,7 @@ class MainWindow(QMainWindow):
         if not cur_pts:
             self._canvas.set_ai_mask_grayscale(None)
             return
-        self._ai_panel.set_status_message("SAM 2.1 即時計算遮罩中...")
+        self._ai_panel.set_status_message(tr("ai_predicting"))
         self._ai_controller.predict_frame(
             img, cur_pts, cur_f, self._ai_panel.selected_model_size()
         )
@@ -781,11 +794,11 @@ class MainWindow(QMainWindow):
     def _on_ai_single_mask_ready(self, mask_qimg: QImage, frame_idx: int) -> None:
         if frame_idx == self._current_frame_idx() and self._ai_panel.is_mark_mode():
             self._canvas.set_ai_mask_grayscale(mask_qimg)
-            self._ai_panel.set_status_message("✓ 已更新即時遮罩（可繼續補點，或直接開始全片追蹤）")
+            self._ai_panel.set_status_message(tr("ai_mask_updated"))
 
     def _on_ai_single_mask_failed(self, err: str) -> None:
-        self._ai_panel.set_status_message(f"AI 預覽失敗：{err}")
-        self._log_drawer.append_log(f"[AI 預覽錯誤] {err}")
+        self._ai_panel.set_status_message(f"{tr('ai_track_failed')}: {err}")
+        self._log_drawer.append_log(f"[AI Preview Error] {err}")
 
     def _start_ai_tracking(self) -> None:
         if not self._env.ffmpeg_path or not self._source_info or not self._track_points:
@@ -816,8 +829,8 @@ class MainWindow(QMainWindow):
         self._ai_tracking_active = False
         self._ai_panel.set_running(False)
         self._ai_panel.set_mark_mode(False)
-        self._ai_panel.set_status_message(f"✓ 遮罩已生成並自動載入：{Path(matte_path_str).name}")
-        self._log_drawer.append_log(f"=== AI 遮罩生成完成：{matte_path_str} ===")
+        self._ai_panel.set_status_message(tr("ai_track_done", name=Path(matte_path_str).name))
+        self._log_drawer.append_log(f"=== AI Matte Ready: {matte_path_str} ===")
         # Automatically load generated matte and switch to Composite preview
         self._preview_mode = PreviewMode.COMPOSITE
         buttons = self._mode_group.buttons()
@@ -828,17 +841,17 @@ class MainWindow(QMainWindow):
     def _on_ai_track_cancelled(self) -> None:
         self._ai_tracking_active = False
         self._ai_panel.set_running(False)
-        self._ai_panel.set_status_message("已取消 AI 追蹤")
+        self._ai_panel.set_status_message(tr("ai_track_cancelled"))
         self._update_ready_state()
 
     def _on_ai_track_failed(self, err: str) -> None:
         self._ai_tracking_active = False
         self._ai_panel.set_running(False)
-        self._ai_panel.set_status_message("✕ AI 追蹤失敗（請展開日誌檢視）")
-        self._log_drawer.append_log(f"[AI 追蹤失敗] {err}")
+        self._ai_panel.set_status_message(tr("ai_track_failed"))
+        self._log_drawer.append_log(f"[AI Track Error] {err}")
         self._log_drawer.set_expanded(True)
         self._update_ready_state()
-        QMessageBox.critical(self, "AI 追蹤失敗", err)
+        QMessageBox.critical(self, "AI Tracking Error", err)
 
     def _start_render(self) -> None:
         if not self._env.ffmpeg_path or not self._source_info or not self._mask_info:
@@ -901,22 +914,22 @@ class MainWindow(QMainWindow):
         self._update_ready_state()
         names = " / ".join(p.name for p in out_paths)
         self._export_panel.set_finished_status(
-            f"✓ 合成完成（耗時 {format_duration(elapsed_sec)}）：{names}",
+            tr("status_done", dur=format_duration(elapsed_sec), names=names),
             enable_open_dir=True,
         )
-        self._log_drawer.append_log(f"=== 算圖完成，總耗時 {elapsed_sec:.2f} 秒 ===")
+        self._log_drawer.append_log(f"=== Render complete in {elapsed_sec:.2f}s ===")
 
     def _on_render_cancelled(self) -> None:
         self._export_panel.set_running(False)
         self._update_ready_state()
-        self._export_panel.set_finished_status("已取消算圖")
+        self._export_panel.set_finished_status(tr("status_cancelled"))
 
     def _on_render_error(self, message: str) -> None:
         self._export_panel.set_running(False)
         self._update_ready_state()
-        self._export_panel.set_finished_status("✕ 算圖失敗（請展開下方日誌檢視詳情）")
+        self._export_panel.set_finished_status(tr("status_failed"))
         self._log_drawer.set_expanded(True)
-        QMessageBox.critical(self, "算圖失敗", message)
+        QMessageBox.critical(self, "Render Error", message)
 
     def _open_output_dir(self) -> None:
         if not self._last_output_paths:

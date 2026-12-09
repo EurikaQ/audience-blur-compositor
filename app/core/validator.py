@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from typing import List
 
+from app.config.i18n import tr
 from app.models.media_info import MediaInfo
 
 
@@ -20,10 +21,7 @@ def validate_pair(source: MediaInfo, mask: MediaInfo) -> List[ValidationMessage]
         messages.append(
             ValidationMessage(
                 level="warning",
-                text=(
-                    f"幀率不一致：原片為 {sv.fps:.2f} fps，遮罩為 {mv.fps:.2f} fps，"
-                    "可能造成時間軸不同步，請確認遮罩匯出設定。"
-                ),
+                text=tr("val_fps_mismatch", sfps=sv.fps, mfps=mv.fps),
             )
         )
 
@@ -35,30 +33,28 @@ def validate_pair(source: MediaInfo, mask: MediaInfo) -> List[ValidationMessage]
             messages.append(
                 ValidationMessage(
                     level="warning",
-                    text=(
-                        f"總幀數有落差：原片 {sv.frame_count} 幀、遮罩 {mv.frame_count} 幀"
-                        f"（相差 {frame_diff} 幀），合成將以較短者為準。"
-                    ),
+                    text=tr("val_frame_mismatch", sf=sv.frame_count, mf=mv.frame_count, diff=frame_diff),
                 )
             )
     elif sv.duration > 0 and mv.duration > 0 and abs(sv.duration - mv.duration) > 0.25:
         messages.append(
             ValidationMessage(
                 level="warning",
-                text=(
-                    f"影片長度有落差：原片 {sv.duration:.2f}s、遮罩 {mv.duration:.2f}s。"
-                ),
+                text=tr("val_dur_mismatch", sd=sv.duration, md=mv.duration),
             )
         )
 
-    # 3. Orientation mismatch check
+    # 3. Orientation / resolution check
     if (sv.effective_width > sv.effective_height) != (mv.effective_width > mv.effective_height):
         messages.append(
             ValidationMessage(
                 level="warning",
-                text=(
-                    f"畫面方向不一致：原片為 {sv.effective_width}×{sv.effective_height}，"
-                    f"遮罩為 {mv.effective_width}×{mv.effective_height}，請確認旋轉方向。"
+                text=tr(
+                    "val_orient_mismatch",
+                    sw=sv.effective_width,
+                    sh=sv.effective_height,
+                    mw=mv.effective_width,
+                    mh=mv.effective_height,
                 ),
             )
         )
@@ -66,9 +62,12 @@ def validate_pair(source: MediaInfo, mask: MediaInfo) -> List[ValidationMessage]
         messages.append(
             ValidationMessage(
                 level="info",
-                text=(
-                    f"遮罩解析度（{mv.effective_width}×{mv.effective_height}）與原片"
-                    f"（{sv.effective_width}×{sv.effective_height}）不同，合成時將自動縮放對齊。"
+                text=tr(
+                    "val_res_scale",
+                    sw=sv.effective_width,
+                    sh=sv.effective_height,
+                    mw=mv.effective_width,
+                    mh=mv.effective_height,
                 ),
             )
         )
@@ -78,9 +77,11 @@ def validate_pair(source: MediaInfo, mask: MediaInfo) -> List[ValidationMessage]
         messages.append(
             ValidationMessage(
                 level="info",
-                text=(
-                    f"偵測到原片為 {sv.hdr_label}（{sv.color_primaries}/{sv.color_transfer}），"
-                    "將自動套用 HDR → Rec.709 SDR 色調映射（Hable），避免輸出發灰。"
+                text=tr(
+                    "val_hdr_notice",
+                    hdr=sv.hdr_label,
+                    prim=sv.color_primaries,
+                    trc=sv.color_transfer,
                 ),
             )
         )
@@ -90,9 +91,10 @@ def validate_pair(source: MediaInfo, mask: MediaInfo) -> List[ValidationMessage]
         messages.append(
             ValidationMessage(
                 level="info",
-                text=(
-                    f"原片音軌為 {source.audio.codec_name.upper()} ({source.audio.channels}ch)，"
-                    "輸出 MP4 時將自動轉碼為 AAC 320kbps 確保 X / TikTok 播放相容。"
+                text=tr(
+                    "val_audio_transcode",
+                    codec=source.audio.codec_name.upper(),
+                    ch=source.audio.channels,
                 ),
             )
         )
