@@ -101,10 +101,14 @@ if !errorlevel!==0 (
 echo [WARN] FFmpeg not found in bin\ or system PATH.
 where winget >nul 2>&1
 if !errorlevel!==0 (
-    echo Installing FFmpeg via winget...
-    winget install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements
+    echo Installing FFmpeg 7.1.1 via winget for widest NVIDIA driver compatibility...
+    winget install --id Gyan.FFmpeg --version 7.1.1 -e --accept-source-agreements --accept-package-agreements
+    if !errorlevel! neq 0 (
+        echo Falling back to latest Gyan.FFmpeg...
+        winget install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements
+    )
 ) else (
-    echo Please download FFmpeg and place ffmpeg.exe and ffprobe.exe into the "bin" folder.
+    echo Please download FFmpeg 7.1.1 and place ffmpeg.exe and ffprobe.exe into the "bin" folder.
 )
 
 :done
