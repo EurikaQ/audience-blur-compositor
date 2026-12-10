@@ -36,7 +36,7 @@ class FileDropCard(QFrame):
         top_row.setContentsMargins(0, 0, 0, 0)
         self._title_lbl = QLabel(role_title)
         self._title_lbl.setObjectName("SectionTitle")
-        self._browse_btn = QPushButton("選取檔案")
+        self._browse_btn = QPushButton(tr("drop_browse"))
         self._browse_btn.setFixedHeight(26)
         self._browse_btn.clicked.connect(self._open_dialog)
         top_row.addWidget(self._title_lbl)
@@ -86,22 +86,27 @@ class FileDropCard(QFrame):
         self.style().polish(self)
 
     def _open_dialog(self) -> None:
+        if not self.isEnabled():
+            return
         start_dir = str(self._current_path.parent) if self._current_path else ""
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            f"選擇{self._role_title}",
+            tr("dlg_pick_video_title", role=self._role_title),
             start_dir,
-            "影片檔案 (*.mp4 *.mov *.mkv *.avi *.m4v *.webm *.mxf);;所有檔案 (*.*)",
+            tr("dlg_pick_video_filter"),
         )
         if file_path:
             self.file_selected.emit(file_path)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
+        if self.isEnabled() and event.button() == Qt.MouseButton.LeftButton:
             self._open_dialog()
         super().mouseReleaseEvent(event)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if not self.isEnabled():
+            event.ignore()
+            return
         if event.mimeData().hasUrls():
             for url in event.mimeData().urls():
                 if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in VIDEO_EXTENSIONS:
@@ -116,6 +121,9 @@ class FileDropCard(QFrame):
 
     def dropEvent(self, event: QDropEvent) -> None:
         self._set_prop("dragHover", "false")
+        if not self.isEnabled():
+            event.ignore()
+            return
         if event.mimeData().hasUrls():
             for url in event.mimeData().urls():
                 if url.isLocalFile():

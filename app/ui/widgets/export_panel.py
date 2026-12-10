@@ -21,6 +21,7 @@ from app.config.i18n import tr
 from app.models.media_info import format_duration
 from app.models.project_params import ExportParams, ExportPresetId, VideoCodec
 from app.models.render_job import RenderProgress
+from app.ui.widgets.clickable_slider import install_no_wheel
 
 
 class ExportPanel(QFrame):
@@ -184,6 +185,14 @@ class ExportPanel(QFrame):
         btn_row.addWidget(self._open_dir_btn, 1)
         layout.addLayout(btn_row)
 
+        install_no_wheel(
+            self._preset_combo,
+            self._x_codec_combo,
+            self._custom_codec,
+            self._custom_cq,
+            self._custom_maxrate,
+            self._custom_res,
+        )
         self.retranslate_ui()
         self._on_preset_changed()
 
@@ -252,6 +261,20 @@ class ExportPanel(QFrame):
 
     def set_output_dir(self, path: str) -> None:
         self._dir_edit.setText(path)
+
+    def set_saved_preset(self, preset_val: str, x_codec_val: str) -> None:
+        try:
+            p_idx = self._preset_combo.findData(ExportPresetId(preset_val))
+            if p_idx >= 0:
+                self._preset_combo.setCurrentIndex(p_idx)
+        except ValueError:
+            pass
+        try:
+            c_idx = self._x_codec_combo.findData(VideoCodec(x_codec_val))
+            if c_idx >= 0:
+                self._x_codec_combo.setCurrentIndex(c_idx)
+        except ValueError:
+            pass
 
     def set_output_preview(self, paths: List[Path]) -> None:
         self._last_preview_paths = list(paths)

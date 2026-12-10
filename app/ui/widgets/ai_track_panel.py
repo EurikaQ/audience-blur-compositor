@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 from app.config.i18n import tr
 from app.models.media_info import format_duration
 from app.models.tracking import Sam2ModelSize
+from app.ui.widgets.clickable_slider import install_no_wheel
 
 
 class AiTrackPanel(QFrame):
@@ -131,7 +132,8 @@ class AiTrackPanel(QFrame):
         model_row.addWidget(self._model_combo, 1)
         layout.addLayout(model_row)
 
-        self._last_pts_counts = (0, 0, 0)
+        self._last_pts_counts = (0, 0, 0, 0)
+        install_no_wheel(self._obj_combo, self._model_combo)
         self._points_summary_lbl = QLabel()
         self._points_summary_lbl.setObjectName("MutedText")
         self._points_summary_lbl.setWordWrap(True)

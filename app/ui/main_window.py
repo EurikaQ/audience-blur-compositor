@@ -1,10 +1,11 @@
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
 from typing import List, Optional
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -44,7 +45,7 @@ from app.core.prober import probe_media
 from app.core.render_runner import RenderRunner
 from app.core.validator import ValidationMessage, validate_pair
 from app.models.media_info import MediaInfo, format_duration
-from app.models.project_params import PreviewMode, VisualParams
+from app.models.project_params import ChromaPrecision, PreviewMode, VisualParams
 from app.models.render_job import RenderProgress
 from app.models.tracking import TrackPoint
 from app.ui.widgets.ai_track_panel import AiTrackPanel
@@ -54,6 +55,28 @@ from app.ui.widgets.export_panel import ExportPanel
 from app.ui.widgets.log_drawer import LogDrawer
 from app.ui.widgets.param_panel import ParamPanel
 from app.ui.widgets.preview_canvas import PreviewCanvas
+
+
+def _format_cli(cmd: List[str]) -> str:
+    if sys.platform == "win32":
+        return subprocess.list2cmdline(cmd)
+    return shlex.join(cmd)
+
+
+class _StartupProbeThread(QThread):
+    """Probes FFmpeg/NVENC and PyTorch/CUDA/MPS in background so UI opens instantly."""
+
+    probe_done = Signal(object, bool, str)  # FFmpegEnvironment, ai_ok, ai_msg
+
+    def __init__(self, custom_ffmpeg: str, custom_ffprobe: str, parent=None) -> None:
+        super().__init__(parent)
+        self._custom_ffmpeg = custom_ffmpeg
+        self._custom_ffprobe = custom_ffprobe
+
+    def run(self) -> None:
+        env = detect_ffmpeg_environment(self._custom_ffmpeg, self._custom_ffprobe)
+        ai_ok, ai_msg = check_ai_environment()
+        self.probe_done.emit(env, ai_ok, ai_msg)
 
 
 class _SettingsDialog(QDialog):
@@ -114,8 +137,10 @@ class _SettingsDialog(QDialog):
         layout.addWidget(buttons)
 
     def _pick_exe(self, target: QLineEdit, name: str) -> None:
-        flt = "執行檔 (*.exe);;所有檔案 (*.*)" if sys.platform == "win32" else "All Files (*)"
-        path, _ = QFileDialog.getOpenFileName(self, f"選取 {name}", target.text(), flt)
+        flt = tr("dlg_pick_exe_filter") if sys.platform == "win32" else "All Files (*)"
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("dlg_pick_exe_title", name=name), target.text(), flt
+        )
         if path:
             target.setText(path)
 
@@ -134,9 +159,8 @@ class MainWindow(QMainWindow):
             max(680, int(self._settings.window_height)),
         )
         self.setMinimumSize(1024, 680)
-        self._env: FFmpegEnvironment = detect_ffmpeg_environment(
-            self._settings.ffmpeg_path, self._settings.ffprobe_path
-        )
+        self._env: FFmpegEnvironment = FFmpegEnvironment(ffmpeg_path=None, ffprobe_path=None)
+        self._env_probing: bool = True
         self._source_info: Optional[MediaInfo] = None
         self._mask_info: Optional[MediaInfo] = None
         self._preview_mode: PreviewMode = PreviewMode.COMPOSITE
@@ -177,7 +201,19 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._apply_saved_settings()
         self._refresh_env_badge()
-        ai_ok, ai_msg = check_ai_environment()
+        self._ai_panel.set_ai_availability(False, tr("ai_checking"))
+
+        # Run FFmpeg + PyTorch GPU detection in background so window appears immediately
+        self._startup_probe = _StartupProbeThread(
+            self._settings.ffmpeg_path, self._settings.ffprobe_path, self
+        )
+        self._startup_probe.probe_done.connect(self._on_startup_probe_done)
+        self._startup_probe.start()
+
+    def _on_startup_probe_done(self, env: FFmpegEnvironment, ai_ok: bool, ai_msg: str) -> None:
+        self._env = env
+        self._env_probing = False
+        self._refresh_env_badge()
         self._ai_panel.set_ai_availability(ai_ok, ai_msg)
 
     def _build_ui(self) -> None:
@@ -434,6 +470,10 @@ class MainWindow(QMainWindow):
 
     def _apply_saved_settings(self) -> None:
         self._auto_preview_chk.setChecked(self._settings.auto_preview)
+        try:
+            chroma = ChromaPrecision(self._settings.chroma_precision)
+        except ValueError:
+            chroma = ChromaPrecision.YUV420
         self._param_panel.set_params(
             VisualParams(
                 blur_strength=self._settings.blur_strength,
@@ -441,10 +481,15 @@ class MainWindow(QMainWindow):
                 mask_expand=self._settings.mask_expand,
                 bg_dimming=self._settings.bg_dimming,
                 bg_saturation=self._settings.bg_saturation,
+                hdr_tonemap=self._settings.hdr_tonemap,
+                chroma_precision=chroma,
             )
         )
         if self._settings.last_output_dir:
             self._export_panel.set_output_dir(self._settings.last_output_dir)
+        self._export_panel.set_saved_preset(
+            self._settings.export_preset, self._settings.x_codec
+        )
 
     def _save_current_settings(self) -> None:
         vp = self._param_panel.get_params()
@@ -455,6 +500,10 @@ class MainWindow(QMainWindow):
         self._settings.mask_expand = vp.mask_expand
         self._settings.bg_dimming = vp.bg_dimming
         self._settings.bg_saturation = vp.bg_saturation
+        self._settings.hdr_tonemap = vp.hdr_tonemap
+        self._settings.chroma_precision = vp.chroma_precision.value
+        self._settings.export_preset = ep.preset.value
+        self._settings.x_codec = ep.x_codec.value
         if ep.output_dir:
             self._settings.last_output_dir = ep.output_dir
         self._settings.window_maximized = self.isMaximized()
@@ -480,6 +529,19 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self._render_runner.cancel()
+        if self._ai_tracking_active:
+            reply = QMessageBox.question(
+                self,
+                tr("msg_closing_ai_title"),
+                tr("msg_closing_ai_body"),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            self._ai_controller.cancel_tracking()
+        if hasattr(self, "_startup_probe") and self._startup_probe.isRunning():
+            self._startup_probe.wait(3000)
         self._preview_engine.cancel()
         self._ai_controller.shutdown()
         self._save_current_settings()
@@ -520,7 +582,11 @@ class MainWindow(QMainWindow):
         self._refresh_env_badge()
 
     def _refresh_env_badge(self) -> None:
-        if self._env.is_ready and self._env.has_nvenc:
+        if self._env_probing:
+            self._env_pill.setObjectName("StatusPillWarn")
+            self._env_pill.setText(tr("pill_detecting"))
+            self._env_pill.setToolTip("")
+        elif self._env.is_ready and self._env.has_nvenc:
             self._env_pill.setObjectName("StatusPillOk")
             self._env_pill.setText(tr("pill_ready"))
             self._env_pill.setToolTip(f"{self._env.version_line}\n{self._env.ffmpeg_path}")
@@ -643,14 +709,21 @@ class MainWindow(QMainWindow):
             lbl.setWordWrap(True)
             self._banner_layout.addWidget(lbl)
 
+    def _set_busy_lock(self, busy: bool) -> None:
+        """Prevent loading new videos or changing FFmpeg paths during AI tracking / rendering."""
+        self._source_card.setEnabled(not busy)
+        self._mask_card.setEnabled(not busy)
+        self._settings_btn.setEnabled(not busy)
+
     def _update_ready_state(self) -> None:
-        can_preview = self._env.is_ready and self._source_info is not None
+        busy = self._render_runner.is_running or self._ai_tracking_active
+        self._set_busy_lock(busy)
+        can_preview = self._env.is_ready and self._source_info is not None and not busy
         ready = (
             self._env.is_ready
             and self._source_info is not None
             and self._mask_info is not None
-            and not self._render_runner.is_running
-            and not self._ai_tracking_active
+            and not busy
         )
         self._refresh_btn.setEnabled(can_preview)
         self._export_panel.set_can_start(ready)
@@ -672,7 +745,7 @@ class MainWindow(QMainWindow):
             hw_backend=self._env.hw_backend,
         )
         self._export_panel.set_output_preview(out_paths)
-        self._log_drawer.set_command_preview(subprocess.list2cmdline(cmd))
+        self._log_drawer.set_command_preview(_format_cli(cmd))
 
     def _current_timestamp(self) -> float:
         return self._timeline_slider.value() / 1000.0
@@ -860,6 +933,14 @@ class MainWindow(QMainWindow):
     def _undo_last_point(self) -> None:
         if not self._track_points:
             return
+        # Prefer undoing the last point on the current frame first so Undo always has visual feedback
+        cur_f = self._current_frame_idx()
+        for idx in range(len(self._track_points) - 1, -1, -1):
+            if self._track_points[idx].frame_idx == cur_f:
+                self._track_points.pop(idx)
+                self._sync_points_ui()
+                self._request_ai_single_mask()
+                return
         self._track_points.pop()
         self._sync_points_ui()
         self._request_ai_single_mask()
@@ -981,6 +1062,7 @@ class MainWindow(QMainWindow):
             output_matte_path=matte_path,
             model_size=self._ai_panel.selected_model_size(),
             hw_backend=self._env.hw_backend,
+            hdr_tonemap=self._param_panel.get_params().hdr_tonemap,
         )
 
     def _on_ai_track_progress(self, done: int, total: int, fps: float, msg: str) -> None:
@@ -1022,6 +1104,18 @@ class MainWindow(QMainWindow):
         ep = self._export_panel.get_params()
         targets = resolve_output_specs(self._source_info, ep)
 
+        # Prevent in-place overwrite of source or matte input files
+        input_resolved = {
+            self._source_info.path.resolve(),
+            self._mask_info.path.resolve(),
+        }
+        for _, out_path in targets:
+            if out_path.resolve() in input_resolved:
+                QMessageBox.warning(
+                    self, tr("msg_same_path_title"), tr("msg_same_path_body")
+                )
+                return
+
         # Ensure output directory exists
         for _, out_path in targets:
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1048,8 +1142,8 @@ class MainWindow(QMainWindow):
         )
         self._last_output_paths = out_paths
         self._log_drawer.clear_log()
-        self._log_drawer.set_command_preview(subprocess.list2cmdline(cmd))
-        self._log_drawer.append_log("=== 開始合成算圖 ===")
+        self._log_drawer.set_command_preview(_format_cli(cmd))
+        self._log_drawer.append_log("=== Start Render ===")
         self._save_current_settings()
 
         total_duration = min(
@@ -1063,6 +1157,7 @@ class MainWindow(QMainWindow):
 
     def _on_render_started(self) -> None:
         self._export_panel.set_running(True)
+        self._update_ready_state()
 
     def _on_render_progress(self, prog: RenderProgress) -> None:
         self._export_panel.update_progress(prog)

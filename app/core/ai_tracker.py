@@ -1,6 +1,7 @@
 import io
 import os
 import subprocess
+import threading
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -64,6 +65,24 @@ def _read_exact(stream, nbytes: int) -> Optional[bytes]:
             return None
         buf.extend(chunk)
     return bytes(buf)
+
+
+def _start_stderr_drain(stream, tail: List[str], limit: int = 30) -> threading.Thread:
+    """Continuously drain subprocess stderr in a daemon thread to prevent OS pipe deadlocks."""
+    def _reader() -> None:
+        try:
+            for raw_line in iter(stream.readline, b""):
+                text = raw_line.decode("utf-8", errors="replace").strip()
+                if text:
+                    tail.append(text)
+                    if len(tail) > limit:
+                        tail.pop(0)
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    return t
 
 
 def _group_prompts_for_frame(
@@ -272,6 +291,7 @@ class Sam2TrackerEngine:
         output_matte_path: Path,
         model_size: Sam2ModelSize,
         hw_backend: str = "nvenc",
+        hdr_tonemap: bool = True,
         work_max_edge: int = 1024,
         progress_cb: Optional[Callable[[int, int, float, str], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
@@ -301,9 +321,9 @@ class Sam2TrackerEngine:
         anchor_frame = min(points_by_frame.keys())
         output_matte_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Decoder: reads source in-place, auto-rotates, scales to working resolution RGB24
+        # Decoder: reads source in-place, auto-rotates, normalizes to CFR to prevent VFR drift
         dec_vf = [f"scale=w={work_w}:h={work_h}:flags=bilinear", "setsar=1"]
-        hdr_chain = build_hdr_to_sdr_chain(source_info, enabled=True)
+        hdr_chain = build_hdr_to_sdr_chain(source_info, enabled=hdr_tonemap)
         if hdr_chain:
             dec_vf.append(hdr_chain)
         dec_cmd = [
@@ -313,7 +333,8 @@ class Sam2TrackerEngine:
             "-nostdin",
             "-i", str(source_info.path),
             "-vf", ",".join(dec_vf),
-            "-fps_mode", "passthrough",
+            "-fps_mode", "cfr",
+            "-r", fps_arg,
             "-f", "rawvideo",
             "-pix_fmt", "rgb24",
             "pipe:1",
@@ -363,10 +384,15 @@ class Sam2TrackerEngine:
         sub_kwargs = _hidden_subprocess_kwargs()
         dec_proc = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **sub_kwargs)
         enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, **sub_kwargs)
+        dec_err_tail: List[str] = []
+        enc_err_tail: List[str] = []
+        dec_err_thread = _start_stderr_drain(dec_proc.stderr, dec_err_tail)
+        enc_err_thread = _start_stderr_drain(enc_proc.stderr, enc_err_tail)
 
         t_start = time.perf_counter()
         processed = 0
         cancelled = False
+        had_error = False
 
         try:
             # Step 1: If anchor_frame > 0, buffer frames 0..anchor_frame-1 as compact JPEGs
@@ -393,7 +419,9 @@ class Sam2TrackerEngine:
             if cancelled:
                 return None
             if anchor_img is None:
-                dec_err = (dec_proc.stderr.read() or b"").decode("utf-8", errors="replace").strip()
+                had_error = True
+                dec_err_thread.join(timeout=1.0)
+                dec_err = "\n".join(dec_err_tail[-5:])
                 raise RuntimeError(
                     f"FFmpeg 無法解碼影片影格（anchor={anchor_frame}）：{dec_err or 'EOF'}"
                 )
@@ -487,17 +515,30 @@ class Sam2TrackerEngine:
 
             del fwd_session
 
+        except Exception:
+            had_error = True
+            raise
         finally:
             if enc_proc.stdin:
                 try:
                     enc_proc.stdin.close()
                 except Exception:
                     pass
-            if cancelled:
-                dec_proc.kill()
-                enc_proc.kill()
+            if cancelled or had_error:
+                for p in (dec_proc, enc_proc):
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+            if dec_proc.stdout:
+                try:
+                    dec_proc.stdout.close()
+                except Exception:
+                    pass
             dec_proc.wait()
             enc_proc.wait()
+            dec_err_thread.join(timeout=1.0)
+            enc_err_thread.join(timeout=1.0)
 
         if cancelled:
             try:
@@ -508,7 +549,7 @@ class Sam2TrackerEngine:
             return None
 
         if enc_proc.returncode != 0:
-            err = (enc_proc.stderr.read() or b"").decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"遮罩影片編碼失敗：{err}")
+            err = "\n".join(enc_err_tail[-10:])
+            raise RuntimeError(f"遮罩影片編碼失敗：{err or f'exit {enc_proc.returncode}'}")
 
         return output_matte_path

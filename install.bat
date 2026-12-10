@@ -8,28 +8,23 @@ echo   Audience Blur Compositor - One-Click Installer
 echo ============================================================
 echo.
 
-REM 1. Find a real Python 3.10+ executable (avoid WindowsApps Store stub)
+REM 1. Find a real Python 3.10 - 3.13 executable (avoid WindowsApps stub and unsupported 3.14+)
 set "PY_CMD="
-python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
-if !errorlevel!==0 (
-    set "PY_CMD=python"
-    goto :python_found
+call :try_py py -3.12
+call :try_py py -3.11
+call :try_py py -3.13
+call :try_py python
+call :try_py py -3
+
+if "!PY_CMD!"=="" (
+    echo [ERROR] Python 3.10 - 3.13 not found!
+    echo Please install Python 3.12 from https://www.python.org/downloads/
+    echo Make sure to check "Add python.exe to PATH" during installation.
+    echo.
+    pause
+    exit /b 1
 )
 
-py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
-if !errorlevel!==0 (
-    set "PY_CMD=py -3"
-    goto :python_found
-)
-
-echo [ERROR] Python 3.10 - 3.13 not found!
-echo Please install Python 3.12 from https://www.python.org/downloads/
-echo Make sure to check "Add python.exe to PATH" during installation.
-echo.
-pause
-exit /b 1
-
-:python_found
 for /f "tokens=*" %%v in ('!PY_CMD! --version 2^>^&1') do echo [OK] Found %%v
 
 REM 2. Create virtual environment
@@ -119,3 +114,10 @@ echo   Double-click "start.bat" to launch Audience Blur Compositor.
 echo ============================================================
 echo.
 pause
+exit /b 0
+
+:try_py
+if not "!PY_CMD!"=="" exit /b 0
+%* -c "import sys; v=sys.version_info; raise SystemExit(0 if (3,10) <= v[:2] <= (3,13) else 1)" >nul 2>&1
+if !errorlevel!==0 set "PY_CMD=%*"
+exit /b 0

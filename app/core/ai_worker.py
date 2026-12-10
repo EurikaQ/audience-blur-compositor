@@ -42,18 +42,30 @@ class _Sam2Worker(QObject):
         super().__init__()
         self._engine = Sam2TrackerEngine()
         self._cancel_event = threading.Event()
+        self._latest_single_req_id = 0
+        self._req_lock = threading.Lock()
+
+    def next_single_req_id(self) -> int:
+        with self._req_lock:
+            self._latest_single_req_id += 1
+            return self._latest_single_req_id
 
     def request_cancel(self) -> None:
         self._cancel_event.set()
 
-    @Slot(QImage, list, int, object)
+    @Slot(QImage, list, int, object, int)
     def run_single_frame(
         self,
         frame_qimage: QImage,
         frame_points: List[TrackPoint],
         frame_idx: int,
         model_size: Sam2ModelSize,
+        req_id: int,
     ) -> None:
+        # Skip stale queued click requests if a newer click already arrived
+        with self._req_lock:
+            if req_id != self._latest_single_req_id:
+                return
         try:
             pil_img = _qimage_to_pil_rgb(frame_qimage)
             mask_u8 = self._engine.predict_single_frame(
@@ -62,11 +74,14 @@ class _Sam2Worker(QObject):
                 model_size,
                 status_cb=self.status_changed.emit,
             )
+            with self._req_lock:
+                if req_id != self._latest_single_req_id:
+                    return
             self.single_mask_ready.emit(_mask_u8_to_qimage(mask_u8), frame_idx)
         except Exception as exc:
             self.single_mask_failed.emit(str(exc))
 
-    @Slot(str, object, list, str, object, str)
+    @Slot(str, object, list, str, object, str, bool)
     def run_full_tracking(
         self,
         ffmpeg_path: str,
@@ -75,6 +90,7 @@ class _Sam2Worker(QObject):
         output_matte_path: str,
         model_size: Sam2ModelSize,
         hw_backend: str,
+        hdr_tonemap: bool,
     ) -> None:
         self._cancel_event.clear()
         try:
@@ -85,6 +101,7 @@ class _Sam2Worker(QObject):
                 output_matte_path=Path(output_matte_path),
                 model_size=model_size,
                 hw_backend=hw_backend,
+                hdr_tonemap=hdr_tonemap,
                 progress_cb=self.track_progress.emit,
                 cancel_check=self._cancel_event.is_set,
             )
@@ -99,8 +116,8 @@ class _Sam2Worker(QObject):
 class AiTrackingController(QObject):
     """Owns a persistent background QThread keeping SAM 2.1 warm in VRAM."""
 
-    _sig_single = Signal(QImage, list, int, object)
-    _sig_track = Signal(str, object, list, str, object, str)
+    _sig_single = Signal(QImage, list, int, object, int)
+    _sig_track = Signal(str, object, list, str, object, str, bool)
 
     status_changed = Signal(str)
     single_mask_ready = Signal(QImage, int)
@@ -136,7 +153,8 @@ class AiTrackingController(QObject):
         frame_idx: int,
         model_size: Sam2ModelSize,
     ) -> None:
-        self._sig_single.emit(frame_qimage, frame_points, frame_idx, model_size)
+        req_id = self._worker.next_single_req_id()
+        self._sig_single.emit(frame_qimage, frame_points, frame_idx, model_size, req_id)
 
     def start_tracking(
         self,
@@ -146,6 +164,7 @@ class AiTrackingController(QObject):
         output_matte_path: Path,
         model_size: Sam2ModelSize,
         hw_backend: str,
+        hdr_tonemap: bool = True,
     ) -> None:
         self._sig_track.emit(
             ffmpeg_path,
@@ -154,6 +173,7 @@ class AiTrackingController(QObject):
             str(output_matte_path),
             model_size,
             hw_backend,
+            hdr_tonemap,
         )
 
     def cancel_tracking(self) -> None:
@@ -162,4 +182,6 @@ class AiTrackingController(QObject):
     def shutdown(self) -> None:
         self._worker.request_cancel()
         self._thread.quit()
-        self._thread.wait(3000)
+        if not self._thread.wait(8000):
+            self._thread.terminate()
+            self._thread.wait(1000)

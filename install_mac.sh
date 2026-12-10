@@ -7,17 +7,19 @@ echo "  Audience Blur Compositor - macOS Installer"
 echo "============================================================"
 echo ""
 
-# 1. Check Python 3
+# 1. Find a real Python 3.10 - 3.13 executable (avoid macOS built-in Python 3.9)
 PYTHON_BIN=""
-for cand in python3.12 python3.11 python3.13 python3; do
+for cand in python3.12 python3.11 python3.13 /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3.11 /opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3 python3; do
     if command -v "$cand" >/dev/null 2>&1; then
-        PYTHON_BIN="$cand"
-        break
+        if "$cand" -c "import sys; v=sys.version_info; raise SystemExit(0 if (3,10) <= v[:2] <= (3,13) else 1)" >/dev/null 2>&1; then
+            PYTHON_BIN="$cand"
+            break
+        fi
     fi
 done
 
 if [ -z "$PYTHON_BIN" ]; then
-    echo "[ERROR] Python 3 not found!"
+    echo "[ERROR] Python 3.10 - 3.13 not found (macOS built-in Python 3.9 is too old)!"
     echo "Install via Homebrew: brew install python@3.12"
     exit 1
 fi
@@ -47,13 +49,13 @@ else
 fi
 
 echo ""
-echo "[2/3] Installing UI + SAM 2.1 AI packages..."
+echo "[2/3] Upgrading pip and installing PyTorch (Apple Metal MPS on Apple Silicon)..."
 .venv/bin/python -m pip install --upgrade pip
-.venv/bin/python -m pip install -e ".[ai]"
+.venv/bin/python -m pip install --upgrade torch torchvision
 
 echo ""
-echo "[3/3] Installing PyTorch (with Apple Metal MPS acceleration on Apple Silicon)..."
-.venv/bin/python -m pip install torch torchvision
+echo "[3/3] Installing PySide6 UI + SAM 2.1 AI packages..."
+.venv/bin/python -m pip install -e ".[ai]"
 
 chmod +x start_mac.sh
 

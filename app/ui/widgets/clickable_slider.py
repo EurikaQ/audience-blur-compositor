@@ -1,8 +1,26 @@
 from typing import Iterable, List
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPaintEvent, QPen, QWheelEvent
-from PySide6.QtWidgets import QSlider, QStyle, QStyleOptionSlider
+from PySide6.QtWidgets import QSlider, QStyle, QStyleOptionSlider, QWidget
+
+
+class _NoWheelFilter(QObject):
+    """Event filter that ignores wheel events so scrolling a parent ScrollArea never mutates inputs."""
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Wheel:
+            event.ignore()
+            return True
+        return super().eventFilter(watched, event)
+
+
+def install_no_wheel(*widgets: QWidget) -> None:
+    """Disable mouse-wheel value changes on QComboBox / QSpinBox inside scrollable panels."""
+    for w in widgets:
+        f = _NoWheelFilter(w)
+        w.installEventFilter(f)
+        w.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
 
 class ClickJumpSlider(QSlider):

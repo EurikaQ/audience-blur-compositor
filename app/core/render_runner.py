@@ -196,6 +196,13 @@ class RenderRunner(QObject):
         elapsed = time.perf_counter() - self._started_at
 
         if self._cancelled:
+            # Clean up incomplete output files on cancel
+            for out_p in self._output_paths:
+                try:
+                    if out_p.exists():
+                        out_p.unlink()
+                except Exception:
+                    pass
             self.finished_cancelled.emit()
             return
 

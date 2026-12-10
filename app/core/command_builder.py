@@ -210,6 +210,13 @@ def build_render_command(
     return cmd, output_paths
 
 
+def _safe_seek_timestamp(source_info: MediaInfo, timestamp_sec: float) -> float:
+    fps = source_info.video.fps if source_info.video.fps > 0 else 60.0
+    margin = max(0.05, 1.5 / fps)
+    max_ts = max(0.0, source_info.duration - margin)
+    return max(0.0, min(timestamp_sec, max_ts))
+
+
 def build_preview_command(
     ffmpeg_path: str,
     source_info: MediaInfo,
@@ -220,7 +227,7 @@ def build_preview_command(
     max_preview_edge: int = 0,
 ) -> List[str]:
     """Build single-frame preview FFmpeg CLI writing BMP directly to stdout."""
-    ts = max(0.0, min(timestamp_sec, max(0.0, source_info.duration - 0.02)))
+    ts = _safe_seek_timestamp(source_info, timestamp_sec)
     filtergraph, out_label = build_preview_filtergraph(
         source_info=source_info,
         mask_info=mask_info,
@@ -255,7 +262,7 @@ def build_source_frame_command(
     hdr_tonemap: bool = True,
 ) -> List[str]:
     """Extract a single frame from source video only (used before a matte exists / during AI marking)."""
-    ts = max(0.0, min(timestamp_sec, max(0.0, source_info.duration - 0.02)))
+    ts = _safe_seek_timestamp(source_info, timestamp_sec)
     src_w = source_info.video.effective_width
     src_h = source_info.video.effective_height
 

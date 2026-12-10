@@ -18,6 +18,10 @@ class AppSettings:
     mask_expand: float = 0.0
     bg_dimming: float = 0.0
     bg_saturation: float = 0.0
+    hdr_tonemap: bool = True
+    chroma_precision: str = "yuv420p"
+    export_preset: str = "x_4k60"
+    x_codec: str = "h264_nvenc"
     window_width: int = 1320
     window_height: int = 860
     window_maximized: bool = False

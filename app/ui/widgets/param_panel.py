@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 
 from app.config.i18n import tr
 from app.models.project_params import ChromaPrecision, MaskRangeMode, VisualParams
-from app.ui.widgets.clickable_slider import ClickJumpSlider
+from app.ui.widgets.clickable_slider import ClickJumpSlider, install_no_wheel
 
 
 class _SliderRow(QWidget):
@@ -189,6 +189,7 @@ class ParamPanel(QFrame):
         chroma_row.addWidget(self._chroma_lbl)
         chroma_row.addWidget(self._chroma_combo, 1)
         layout.addLayout(chroma_row)
+        install_no_wheel(self._range_combo, self._chroma_combo)
 
         self.retranslate_ui()
 
@@ -238,6 +239,14 @@ class ParamPanel(QFrame):
         self._invert_chk.blockSignals(True)
         self._invert_chk.setChecked(params.invert_mask)
         self._invert_chk.blockSignals(False)
+        self._hdr_chk.blockSignals(True)
+        self._hdr_chk.setChecked(params.hdr_tonemap)
+        self._hdr_chk.blockSignals(False)
+        c_idx = self._chroma_combo.findData(params.chroma_precision)
+        if c_idx >= 0:
+            self._chroma_combo.blockSignals(True)
+            self._chroma_combo.setCurrentIndex(c_idx)
+            self._chroma_combo.blockSignals(False)
 
     def reset_defaults(self) -> None:
         for row in (self._blur, self._feather, self._expand, self._dimming, self._saturation):
