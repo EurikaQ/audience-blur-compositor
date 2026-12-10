@@ -149,6 +149,18 @@ class Sam2TrackerEngine:
         self._device: str = "cpu"
         self._dtype = None
 
+    def _release_device_cache(self) -> None:
+        """Return freed GPU blocks to the allocator after a tracking pass."""
+        try:
+            import torch
+
+            if self._device == "cuda" and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            elif self._device == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+                torch.mps.empty_cache()
+        except Exception:
+            pass
+
     def ensure_loaded(
         self,
         model_size: Sam2ModelSize | str,
@@ -237,6 +249,7 @@ class Sam2TrackerEngine:
         with torch.inference_mode():
             out = self._model(
                 inference_session=session,
+                frame_idx=0,
                 frame=inputs.pixel_values[0].to(self._device, dtype=self._dtype),
             )
             video_res_masks = self._processor.post_process_masks(
@@ -245,7 +258,61 @@ class Sam2TrackerEngine:
                 binarize=False,
             )[0]
 
-        return _combine_masks_to_u8(video_res_masks, h, w)
+        mask_u8 = _combine_masks_to_u8(video_res_masks, h, w)
+        del video_res_masks, out, session
+        return mask_u8
+
+    def _prune_streaming_session(self, session, current_frame_idx: int) -> None:
+        """Keep streaming VRAM strictly O(1) with zero accuracy loss.
+
+        SAM 2.1 streaming inference only ever reads:
+        - `processed_frames[current_frame_idx]` during the current step
+        - `non_cond_frame_outputs` spatial memory from the last `num_maskmem - 1` frames
+        - `non_cond_frame_outputs` object pointers from the last `max_object_pointers_in_encoder - 1` frames
+        - `cond_frame_outputs` spatial memory + object pointers from user-marked keyframes
+        Dropping consumed frames, unused `high_res_masks`/`pred_masks`, and out-of-window
+        non-conditioning outputs prevents unbounded VRAM growth (~28 MB/frame with 7 objects).
+        """
+        if session.processed_frames is not None:
+            session.processed_frames.pop(current_frame_idx, None)
+
+        num_maskmem = int(getattr(self._model, "num_maskmem", 7) or 7)
+        cfg = getattr(self._model, "config", None)
+        max_obj_ptrs = int(getattr(cfg, "max_object_pointers_in_encoder", 16) or 16)
+
+        spatial_cutoff = current_frame_idx - num_maskmem
+        pointer_cutoff = current_frame_idx - max(num_maskmem, max_obj_ptrs)
+
+        for obj_dict in session.output_dict_per_obj.values():
+            cond = obj_dict.get("cond_frame_outputs")
+            if cond and current_frame_idx in cond:
+                cur_cond = cond[current_frame_idx]
+                cur_cond.pop("high_res_masks", None)
+                cur_cond.pop("pred_masks", None)
+                # Clone slices out of batched multi-object memory tensors so one
+                # conditioning frame cannot pin all objects' batched storage in VRAM.
+                for key in ("maskmem_features", "maskmem_pos_enc"):
+                    tensor = cur_cond.get(key)
+                    if tensor is not None and hasattr(tensor, "clone"):
+                        cur_cond[key] = tensor.contiguous().clone()
+
+            non_cond = obj_dict.get("non_cond_frame_outputs")
+            if not non_cond:
+                continue
+
+            cur_non_cond = non_cond.get(current_frame_idx)
+            if cur_non_cond is not None:
+                cur_non_cond.pop("high_res_masks", None)
+                cur_non_cond.pop("pred_masks", None)
+
+            stale_full = [idx for idx in non_cond if idx <= pointer_cutoff]
+            for idx in stale_full:
+                non_cond.pop(idx, None)
+
+            for idx, entry in non_cond.items():
+                if idx <= spatial_cutoff:
+                    entry.pop("maskmem_features", None)
+                    entry.pop("maskmem_pos_enc", None)
 
     def _run_step(
         self,
@@ -273,6 +340,7 @@ class Sam2TrackerEngine:
         with torch.inference_mode():
             out = self._model(
                 inference_session=session,
+                frame_idx=session_frame_idx,
                 frame=inputs.pixel_values[0].to(self._device, dtype=self._dtype),
             )
             video_res_masks = self._processor.post_process_masks(
@@ -281,7 +349,10 @@ class Sam2TrackerEngine:
                 binarize=False,
             )[0]
 
-        return _combine_masks_to_u8(video_res_masks, work_h, work_w)
+        mask_u8 = _combine_masks_to_u8(video_res_masks, work_h, work_w)
+        del video_res_masks, out
+        self._prune_streaming_session(session, session_frame_idx)
+        return mask_u8
 
     def track_video_to_matte(
         self,
@@ -393,6 +464,8 @@ class Sam2TrackerEngine:
         processed = 0
         cancelled = False
         had_error = False
+        bwd_session = None
+        fwd_session = None
 
         try:
             # Step 1: If anchor_frame > 0, buffer frames 0..anchor_frame-1 as compact JPEGs
@@ -456,7 +529,8 @@ class Sam2TrackerEngine:
                             tr("ai_prog_bwd", cur=processed, tot=total_frames),
                         )
 
-                del bwd_session
+                bwd_session = None
+                self._release_device_cache()
                 pre_frames_jpeg.clear()
 
                 if cancelled:
@@ -513,12 +587,16 @@ class Sam2TrackerEngine:
                         tr("ai_prog_fwd", cur=processed, tot=total_frames),
                     )
 
-            del fwd_session
+            fwd_session = None
+            self._release_device_cache()
 
         except Exception:
             had_error = True
             raise
         finally:
+            bwd_session = None
+            fwd_session = None
+            self._release_device_cache()
             if enc_proc.stdin:
                 try:
                     enc_proc.stdin.close()

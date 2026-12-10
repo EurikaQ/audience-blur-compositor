@@ -180,6 +180,7 @@ class AiTrackPanel(QFrame):
             self._obj_combo.setItemText(i, tr("obj_member", n=oid))
         self._add_obj_btn.setText(tr("btn_add_member"))
         self._add_obj_btn.setToolTip(tr("tip_add_member"))
+        self._obj_combo.setToolTip(tr("tip_add_member"))
         self._undo_btn.setText(tr("btn_undo"))
         self._clear_btn.setText(tr("btn_clear_pts"))
         self._clear_frame_btn.setText(tr("btn_clear_frame_pts"))
@@ -249,9 +250,10 @@ class AiTrackPanel(QFrame):
         if num_points == 0:
             self._points_summary_lbl.setText(tr("pts_empty"))
         else:
-            self._points_summary_lbl.setText(
-                tr("pts_summary", objs=num_objs, pts=num_points, frames=num_frames)
-            )
+            summary = tr("pts_summary", objs=num_objs, pts=num_points, frames=num_frames)
+            if num_objs >= 3:
+                summary += "\n" + tr("pts_multi_hint")
+            self._points_summary_lbl.setText(summary)
         self._refresh_buttons()
 
     def set_status_message(self, text: str) -> None:
