@@ -399,7 +399,10 @@ class MainWindow(QMainWindow):
         self._ai_panel = AiTrackPanel()
         self._ai_panel.mark_mode_toggled.connect(self._on_mark_mode_toggled)
         self._ai_panel.undo_point_requested.connect(self._undo_last_point)
+        self._ai_panel.clear_frame_points_requested.connect(self._clear_current_frame_points)
         self._ai_panel.clear_points_requested.connect(self._clear_all_points)
+        self._ai_panel.prev_marked_frame_requested.connect(lambda: self._jump_marked_frame(-1))
+        self._ai_panel.next_marked_frame_requested.connect(lambda: self._jump_marked_frame(1))
         self._ai_panel.start_tracking_requested.connect(self._start_ai_tracking)
         self._ai_panel.cancel_tracking_requested.connect(self._ai_controller.cancel_tracking)
         right_layout.addWidget(self._ai_panel)
@@ -849,18 +852,60 @@ class MainWindow(QMainWindow):
         self._sync_points_ui()
         self._request_ai_single_mask()
 
+    def _clear_current_frame_points(self) -> None:
+        cur_f = self._current_frame_idx()
+        before = len(self._track_points)
+        self._track_points = [p for p in self._track_points if p.frame_idx != cur_f]
+        if len(self._track_points) == before:
+            return
+        self._live_sam_mask = None
+        self._live_sam_frame_idx = -1
+        self._canvas.set_ai_mask_grayscale(None)
+        if self._live_src_frame is not None:
+            self._canvas.set_image(self._live_src_frame)
+        self._sync_points_ui()
+
     def _clear_all_points(self) -> None:
         self._track_points.clear()
+        self._live_sam_mask = None
+        self._live_sam_frame_idx = -1
         self._canvas.set_ai_mask_grayscale(None)
+        if self._live_src_frame is not None:
+            self._canvas.set_image(self._live_src_frame)
         self._sync_points_ui()
+
+    def _jump_marked_frame(self, direction: int) -> None:
+        if not self._track_points or self._source_info is None:
+            return
+        marked_frames = sorted({p.frame_idx for p in self._track_points})
+        cur_f = self._current_frame_idx()
+        if direction < 0:
+            earlier = [f for f in marked_frames if f < cur_f]
+            target_f = earlier[-1] if earlier else marked_frames[-1]
+        else:
+            later = [f for f in marked_frames if f > cur_f]
+            target_f = later[0] if later else marked_frames[0]
+        fps = self._source_info.video.fps if self._source_info.video.fps > 0 else 60.0
+        target_ms = int(round((target_f / fps) * 1000.0))
+        target_ms = max(0, min(self._timeline_slider.maximum(), target_ms))
+        self._timeline_slider.setValue(target_ms)
 
     def _sync_points_ui(self) -> None:
         cur_f = self._current_frame_idx()
         cur_pts = [p for p in self._track_points if p.frame_idx == cur_f]
         self._canvas.set_frame_points(cur_pts)
         num_objs = len({p.obj_id for p in self._track_points})
-        num_frames = len({p.frame_idx for p in self._track_points})
-        self._ai_panel.update_points_summary(len(self._track_points), num_objs, num_frames)
+        marked_frames = sorted({p.frame_idx for p in self._track_points})
+        self._ai_panel.update_points_summary(
+            len(self._track_points), num_objs, len(marked_frames), len(cur_pts)
+        )
+        # Update golden keyframe markers on the timeline slider
+        if self._source_info is not None and marked_frames:
+            fps = self._source_info.video.fps if self._source_info.video.fps > 0 else 60.0
+            marker_ms = [int(round((f / fps) * 1000.0)) for f in marked_frames]
+            self._timeline_slider.set_marker_values(marker_ms)
+        else:
+            self._timeline_slider.set_marker_values([])
 
     def _request_ai_single_mask(self) -> None:
         img = self._live_src_frame or self._canvas.current_image

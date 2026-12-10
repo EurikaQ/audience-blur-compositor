@@ -1,14 +1,62 @@
+from typing import Iterable, List
+
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QMouseEvent, QWheelEvent
+from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPaintEvent, QPen, QWheelEvent
 from PySide6.QtWidgets import QSlider, QStyle, QStyleOptionSlider
 
 
 class ClickJumpSlider(QSlider):
-    """QSlider that jumps directly to the clicked position and ignores mouse wheel scrolling."""
+    """QSlider that jumps directly to the clicked position, ignores mouse wheel, and draws optional markers."""
+
+    def __init__(self, orientation: Qt.Orientation, parent=None) -> None:
+        super().__init__(orientation, parent)
+        self._marker_values: List[int] = []
+
+    def set_marker_values(self, values: Iterable[int]) -> None:
+        self._marker_values = sorted(set(int(v) for v in values))
+        self.update()
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         # Ignore wheel events so scrolling the side panel never accidentally changes slider values
         event.ignore()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        super().paintEvent(event)
+        if not self._marker_values or self.orientation() != Qt.Orientation.Horizontal:
+            return
+        span_val = self.maximum() - self.minimum()
+        if span_val <= 0:
+            return
+
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        groove = self.style().subControlRect(
+            QStyle.ComplexControl.CC_Slider,
+            opt,
+            QStyle.SubControl.SC_SliderGroove,
+            self,
+        )
+        handle = self.style().subControlRect(
+            QStyle.ComplexControl.CC_Slider,
+            opt,
+            QStyle.SubControl.SC_SliderHandle,
+            self,
+        )
+        slider_min = groove.x() + handle.width() // 2
+        slider_max = groove.right() - handle.width() // 2
+        pixel_span = max(1, slider_max - slider_min)
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cy = groove.center().y()
+        for val in self._marker_values:
+            clamped = max(self.minimum(), min(self.maximum(), val))
+            ratio = (clamped - self.minimum()) / float(span_val)
+            x = slider_min + ratio * pixel_span
+            painter.setPen(QPen(QColor("#18181c"), 1.0))
+            painter.setBrush(QColor("#facc15"))
+            painter.drawEllipse(int(round(x)) - 3, cy - 3, 6, 6)
+        painter.end()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:

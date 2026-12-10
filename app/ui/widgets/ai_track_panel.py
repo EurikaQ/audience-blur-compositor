@@ -20,7 +20,10 @@ class AiTrackPanel(QFrame):
     mark_mode_toggled = Signal(bool)
     active_object_changed = Signal(int)
     undo_point_requested = Signal()
+    clear_frame_points_requested = Signal()
     clear_points_requested = Signal()
+    prev_marked_frame_requested = Signal()
+    next_marked_frame_requested = Signal()
     start_tracking_requested = Signal()
     cancel_tracking_requested = Signal()
 
@@ -31,6 +34,7 @@ class AiTrackPanel(QFrame):
         self._num_objects = 1
         self._has_source = False
         self._has_points = False
+        self._has_cur_frame_points = False
         self._ai_available = False
         self._running = False
 
@@ -87,6 +91,29 @@ class AiTrackPanel(QFrame):
         obj_row.addWidget(self._undo_btn)
         obj_row.addWidget(self._clear_btn)
         layout.addLayout(obj_row)
+
+        # Multi-frame navigation & clear-current-frame row
+        nav_row = QHBoxLayout()
+        nav_row.setSpacing(6)
+        self._prev_mark_btn = QPushButton()
+        self._prev_mark_btn.setFixedHeight(26)
+        self._prev_mark_btn.setEnabled(False)
+        self._prev_mark_btn.clicked.connect(self.prev_marked_frame_requested.emit)
+
+        self._next_mark_btn = QPushButton()
+        self._next_mark_btn.setFixedHeight(26)
+        self._next_mark_btn.setEnabled(False)
+        self._next_mark_btn.clicked.connect(self.next_marked_frame_requested.emit)
+
+        self._clear_frame_btn = QPushButton()
+        self._clear_frame_btn.setFixedHeight(26)
+        self._clear_frame_btn.setEnabled(False)
+        self._clear_frame_btn.clicked.connect(self.clear_frame_points_requested.emit)
+
+        nav_row.addWidget(self._prev_mark_btn, 1)
+        nav_row.addWidget(self._next_mark_btn, 1)
+        nav_row.addWidget(self._clear_frame_btn, 1)
+        layout.addLayout(nav_row)
 
         # Model size selector
         model_row = QHBoxLayout()
@@ -152,6 +179,9 @@ class AiTrackPanel(QFrame):
         self._add_obj_btn.setToolTip(tr("tip_add_member"))
         self._undo_btn.setText(tr("btn_undo"))
         self._clear_btn.setText(tr("btn_clear_pts"))
+        self._clear_frame_btn.setText(tr("btn_clear_frame_pts"))
+        self._prev_mark_btn.setText(tr("btn_prev_mark"))
+        self._next_mark_btn.setText(tr("btn_next_mark"))
         self._model_lbl.setText(tr("lbl_ai_model"))
         model_keys = ["model_small", "model_tiny", "model_base_plus", "model_large"]
         for i, key in enumerate(model_keys):
@@ -187,9 +217,16 @@ class AiTrackPanel(QFrame):
         self._has_source = has_source
         self._refresh_buttons()
 
-    def update_points_summary(self, num_points: int, num_objs: int, num_frames: int) -> None:
-        self._last_pts_counts = (num_points, num_objs, num_frames)
+    def update_points_summary(
+        self,
+        num_points: int,
+        num_objs: int,
+        num_frames: int,
+        cur_frame_points: int = 0,
+    ) -> None:
+        self._last_pts_counts = (num_points, num_objs, num_frames, cur_frame_points)
         self._has_points = num_points > 0
+        self._has_cur_frame_points = cur_frame_points > 0
         if num_points == 0:
             self._points_summary_lbl.setText(tr("pts_empty"))
         else:
@@ -232,3 +269,6 @@ class AiTrackPanel(QFrame):
         can_mark = self._ai_available and self._has_source and not self._running
         self._mark_btn.setEnabled(can_mark)
         self._track_btn.setEnabled(can_mark and self._has_points)
+        self._prev_mark_btn.setEnabled(not self._running and self._has_points)
+        self._next_mark_btn.setEnabled(not self._running and self._has_points)
+        self._clear_frame_btn.setEnabled(not self._running and self._has_cur_frame_points)
