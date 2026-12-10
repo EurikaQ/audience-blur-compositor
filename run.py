@@ -15,7 +15,10 @@ def main() -> int:
         app.setStyleSheet(qss_path.read_text(encoding="utf-8"))
 
     window = MainWindow()
-    window.show()
+    if window._settings.window_maximized:
+        window.showMaximized()
+    else:
+        window.show()
     return app.exec()
 
 

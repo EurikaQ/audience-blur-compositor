@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 
 from app.config.i18n import tr
 from app.models.project_params import ChromaPrecision, MaskRangeMode, VisualParams
+from app.ui.widgets.clickable_slider import ClickJumpSlider
 
 
 class _SliderRow(QWidget):
@@ -47,7 +48,7 @@ class _SliderRow(QWidget):
         if tooltip:
             self._label.setToolTip(tooltip)
 
-        self._slider = QSlider(Qt.Orientation.Horizontal)
+        self._slider = ClickJumpSlider(Qt.Orientation.Horizontal)
         steps = int(round((max_val - min_val) / step))
         self._slider.setRange(0, steps)
         self._slider.setValue(self._to_int(default_val))

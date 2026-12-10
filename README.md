@@ -38,6 +38,17 @@
 3. **「✨ AI 追尾＆マスク自動生成」** をクリック（初回のみ選択した SAM 2.1 モデルを自動ダウンロード）。
 4. 追尾完了後に合成プレビューが自動表示されるので、ぼかし強度・フェザー・背景トーンダウンを調整して **「合成・書き出し開始」**！
 
+### 💡 追尾精度を上げるコツ（Tips）
+- **ペンライト・マイク・うちわなど手持ちアイテムもくっきり残す**：
+  - マイク等の小さなアイテムは、同じ「人物 1」のままアイテム上を **左クリック (`+`)** で追加できます。
+  - うちわ・タオル・大きく振るペンライト等は **`+ 追加`** で別ターゲット（人物 2）として指定すると、色や動きが違っても途切れにくく、書き出し時に自動で 1 枚のマスクへ統合されます。
+- **途中で隠れたり振り向いて外れそうな場合**：シークバーをクリック（または `-1f / +1f` でコマ送り）して該当フレームへ移動し、左クリック (`+`) / 右クリック (`-`) で補強してから全編追尾すると安定します。
+- **全編追尾前にぼかし具合を確認**：マークモードで人物をクリックした直後でも、上部の **`合成結果`** やぼかし・フェザーのスライダーを動かせば、その場で即座に仕上がりイメージを確認できます。
+
+### 🔄 v0.1.0 から v0.2.0 へのアップデート方法
+- **ZIP 版をご利用の方**：`v0.2.0` の ZIP をダウンロードし、**既存のフォルダへ上書き展開するだけ**で完了です（`.venv`・`bin`・`settings.json` はそのまま維持されるため、**`install.bat` の再実行や PyTorch / AI モデルの再ダウンロードは不要**です）。展開後はそのまま `start.bat`（Mac は `./start_mac.sh`）で起動してください。
+- **Git 版をご利用の方**：フォルダ内で `git pull` を実行するだけで更新できます。
+
 ### ❓ トラブルシューティング
 - **「NVENC ドライバ不一致」と表示される場合**：PATH 上の最新 FFmpeg が新しい NVIDIA ドライバを要求しています。ドライバを更新するか、互換性のある `ffmpeg.exe` / `ffprobe.exe` を `bin/` フォルダへ配置（または右上の **⚙ FFmpeg 設定** から指定）してください。
 
@@ -71,6 +82,17 @@
 3. 按 **「✨ 開始 AI 追蹤並生成遮罩」**（首次使用該模型大小會自動下載權重）。
 4. 追蹤完成自動載入成品預覽，微調模糊／羽化／壓暗後按 **「開始合成輸出」** 即可！
 
+### 💡 追蹤與操作小技巧（Tips）
+- **保留手上拿的麥克風、手燈、應援扇／毛巾**：
+  - 體積較小且緊貼手部的物品（如麥克風），可直接在「人物 1」下用 **左鍵 (`+`)** 點擊併入遮罩。
+  - 體積較大、發光或大幅揮動的物品（如應援扇、毛巾、手燈），建議按 **`+ 新增`** 另建一個對象（人物 2）單獨標記，追蹤更穩且輸出時會自動合併成同一張保留遮罩。
+- **途中被擋住或轉身補點**：直接點擊時間軸任意位置（或用 `-1f / +1f` 逐幀微調）跳到該影格補點 `+` / `-`，再按開始 AI 追蹤即可自動重新鎖定。
+- **追蹤前先看模糊成品**：標記完單幀後，就能直接切換上方 **`成品`** 並拖動模糊／羽化／微壓暗滑桿即時預覽效果，不用等整支影片追完！
+
+### 🔄 從 v0.1.0 升級到 v0.2.0
+- **使用 ZIP 下載版**：下載 `v0.2.0` 壓縮檔，**直接解壓縮並覆蓋原本的資料夾**即可（原有的 `.venv`、`bin`、`settings.json` 都會完整保留，**不需要重跑 `install.bat` 或重新下載 PyTorch 與 AI 權重**）。覆蓋完成直接雙擊 `start.bat`（Mac 執行 `./start_mac.sh`）啟動！
+- **使用 Git 版**：在專案資料夾執行 `git pull` 即可完成更新。
+
 ---
 
 <a id="english"></a>
@@ -100,3 +122,16 @@ A lightweight desktop tool for 4K 60fps vertical concert fancams, combining **SA
 2. Enable **Click Canvas to Mark Subject** → left-click subject(s) (`+`) / right-click background (`-`) to preview the live mask.
 3. Click **Start AI Tracking & Generate Matte** (downloads the selected SAM 2.1 weights on first use).
 4. Fine-tune blur, feather, and dimming in the live composite preview, then click **Start Render**.
+
+### 💡 Tips for Best Tracking Results
+- **Keeping handheld items (mic, lightstick, fan, towel) sharp**:
+  - For small items close to the hand (e.g., microphones), simply left-click (`+`) on the item under the same subject.
+  - For larger, glowing, or fast-moving props (e.g., lightsticks, uchiwa fans, towels), click **`+ Add`** to track them as a separate target (Subject 2) — SAM 2.1 tracks them much more reliably and all targets automatically merge into one matte.
+- **Refining turns or occlusions**: Click anywhere on the timeline (or use `-1f / +1f` frame step) to add corrective `+` / `-` points on tricky frames before running full tracking.
+- **Preview blur before tracking**: Right after clicking your subject in Mark Mode, switch to **Composite** and adjust Blur / Feather / Dimming to preview the exact look in real time before running full-video tracking.
+
+### 🔄 Upgrading from v0.1.0 to v0.2.0
+- **ZIP Release users**: Download the `v0.2.0` ZIP and **extract/overwrite into your existing folder**. Your `.venv`, `bin/`, and `settings.json` remain untouched — **no need to re-run `install.bat` or re-download PyTorch / SAM 2.1 weights**. Just launch `start.bat` (`./start_mac.sh` on macOS).
+- **Git users**: Simply run `git pull` in the project folder.
+
+

@@ -1,6 +1,6 @@
 [project]
 name = "audience-blur-compositor"
-version = "0.1.0"
+version = "0.2.0"
 description = "One-click concert fancam audience blur compositor powered by FFmpeg + NVIDIA NVENC"
 requires-python = ">=3.10"
 dependencies = [

@@ -37,17 +37,26 @@ def _should_stretch_mask_range(mask_info: MediaInfo, mode: MaskRangeMode) -> boo
     return mask_info.video.color_range.lower() != "pc"
 
 
+def _compute_preview_size(src_w: int, src_h: int, max_preview_edge: int) -> Tuple[int, int, float]:
+    """Compute even-aligned preview dimensions and scale ratio relative to source."""
+    if max_preview_edge <= 0 or max(src_w, src_h) <= max_preview_edge:
+        return _even(src_w), _even(src_h), 1.0
+    ratio = max_preview_edge / float(max(src_w, src_h))
+    pw = max(2, int(round(src_w * ratio / 2.0)) * 2)
+    ph = max(2, int(round(src_h * ratio / 2.0)) * 2)
+    return pw, ph, pw / float(max(1, src_w))
+
+
 def _build_mask_luma_chain(
-    source_info: MediaInfo,
+    target_w: int,
+    target_h: int,
     mask_info: MediaInfo,
     params: VisualParams,
+    scale_ratio: float = 1.0,
 ) -> str:
     """Build filter chain from [1:v] to single-plane 8-bit full-range gray [mask_y]."""
-    src_w = _even(source_info.video.effective_width)
-    src_h = _even(source_info.video.effective_height)
-
     steps: List[str] = [
-        f"scale=w={src_w}:h={src_h}:flags=bilinear",
+        f"scale=w={target_w}:h={target_h}:flags=bilinear",
         "setsar=1",
         "format=yuv420p",
         "extractplanes=y",
@@ -59,20 +68,18 @@ def _build_mask_luma_chain(
     if params.invert_mask:
         steps.append("negate")
 
-    # Smooth morphology for dilate (>0) / erode (<0)
-    expand = float(params.mask_expand)
+    # Smooth morphology for dilate (>0) / erode (<0), scaled proportionally for preview
+    expand = float(params.mask_expand) * scale_ratio
     if abs(expand) >= 0.1:
         radius = abs(expand)
-        sigma = max(0.5, radius * 0.85)
+        sigma = max(0.4, radius * 0.85)
         steps.append(f"gblur=sigma={sigma:.2f}:steps=2")
         if expand > 0:
-            # Shift 50% contour outward with smooth anti-aliased edge
             steps.append("lut=y='clip((val-24)*255/32,0,255)'")
         else:
-            # Shift 50% contour inward with smooth anti-aliased edge
             steps.append("lut=y='clip((val-199)*255/32,0,255)'")
 
-    feather = float(params.mask_feather)
+    feather = float(params.mask_feather) * scale_ratio
     if feather >= 0.1:
         sigma = max(0.3, feather * 0.6)
         steps.append(f"gblur=sigma={sigma:.2f}:steps=2")
@@ -81,21 +88,19 @@ def _build_mask_luma_chain(
 
 
 def _build_mask_yuv_chains(
-    source_info: MediaInfo,
+    target_w: int,
+    target_h: int,
     work_fmt: str,
 ) -> List[str]:
     """Duplicate [mask_y] into Y, U, V planes so maskedmerge never bleeds chroma."""
-    src_w = _even(source_info.video.effective_width)
-    src_h = _even(source_info.video.effective_height)
-
     if work_fmt == "yuv444p":
         return [
             "[mask_y]split=3[my][mu][mv]",
             "[my][mu][mv]mergeplanes=0x001020:yuv444p[mask_yuv]",
         ]
 
-    uv_w = max(2, src_w // 2)
-    uv_h = max(2, src_h // 2)
+    uv_w = max(2, target_w // 2)
+    uv_h = max(2, target_h // 2)
     return [
         "[mask_y]split=2[my][my_uv_src]",
         f"[my_uv_src]scale=w={uv_w}:h={uv_h}:flags=bilinear[my_uv]",
@@ -105,14 +110,13 @@ def _build_mask_yuv_chains(
 
 
 def _build_background_chain(
-    source_info: MediaInfo,
+    target_w: int,
+    target_h: int,
     params: VisualParams,
+    scale_ratio: float = 1.0,
 ) -> str:
     """Build [bg_src] -> [bg] using 1/4-res blur + dimming/saturation + bicubic upscale."""
-    src_w = _even(source_info.video.effective_width)
-    src_h = _even(source_info.video.effective_height)
-
-    blur = float(params.blur_strength)
+    blur = float(params.blur_strength) * scale_ratio
     dim = float(params.bg_dimming)
     sat = float(params.bg_saturation)
 
@@ -120,8 +124,8 @@ def _build_background_chain(
         return "[bg_src]null[bg]"
 
     # 1/4 width and height (even-aligned) for 16x fewer pixels during blur & dimming
-    down_w = max(2, (src_w // 8) * 2)
-    down_h = max(2, (src_h // 8) * 2)
+    down_w = max(2, (target_w // 8) * 2)
+    down_h = max(2, (target_h // 8) * 2)
 
     steps: List[str] = [f"scale=w={down_w}:h={down_h}:flags=area"]
 
@@ -130,7 +134,6 @@ def _build_background_chain(
         steps.append(f"gblur=sigma={sigma:.2f}:steps=2")
 
     if dim <= -0.1:
-        # Scale luma above limited-range black floor (16) to preserve dark contrast
         mult = max(0.4, 1.0 + (dim / 100.0))
         steps.append(f"lut=y='clip(16+(val-16)*{mult:.3f},16,235)'")
 
@@ -138,7 +141,7 @@ def _build_background_chain(
         sat_val = max(0.0, 1.0 + (sat / 100.0))
         steps.append(f"eq=saturation={sat_val:.3f}")
 
-    steps.append(f"scale=w={src_w}:h={src_h}:flags=bicubic")
+    steps.append(f"scale=w={target_w}:h={target_h}:flags=bicubic")
     return "[bg_src]" + ",".join(steps) + "[bg]"
 
 
@@ -147,13 +150,17 @@ def build_composite_filtergraph(
     mask_info: MediaInfo,
     params: VisualParams,
     out_label: str = "comp",
+    target_w: int = 0,
+    target_h: int = 0,
+    scale_ratio: float = 1.0,
 ) -> str:
     """Build the core [0:v]+[1:v] -> [out_label] yuv420p composite filter_complex."""
     work_fmt = params.chroma_precision.value
-    src_w = _even(source_info.video.effective_width)
-    src_h = _even(source_info.video.effective_height)
+    w = _even(target_w) if target_w > 0 else _even(source_info.video.effective_width)
+    h = _even(target_h) if target_h > 0 else _even(source_info.video.effective_height)
 
-    src_steps = [f"scale=w={src_w}:h={src_h}:flags=lanczos", "setsar=1"]
+    scale_flags = "bilinear" if scale_ratio < 0.99 else "lanczos"
+    src_steps = [f"scale=w={w}:h={h}:flags={scale_flags}", "setsar=1"]
     hdr_chain = build_hdr_to_sdr_chain(source_info, params.hdr_tonemap)
     if hdr_chain:
         src_steps.append(hdr_chain)
@@ -161,9 +168,9 @@ def build_composite_filtergraph(
 
     chains: List[str] = [
         "[0:v]" + ",".join(src_steps),
-        _build_background_chain(source_info, params),
-        _build_mask_luma_chain(source_info, mask_info, params),
-        *_build_mask_yuv_chains(source_info, work_fmt),
+        _build_background_chain(w, h, params, scale_ratio=scale_ratio),
+        _build_mask_luma_chain(w, h, mask_info, params, scale_ratio=scale_ratio),
+        *_build_mask_yuv_chains(w, h, work_fmt),
     ]
 
     if work_fmt == "yuv444p":
@@ -182,46 +189,49 @@ def build_preview_filtergraph(
     mode: PreviewMode,
     max_preview_edge: int = 0,
 ) -> Tuple[str, str]:
-    """Build filter_complex for single-frame preview. Returns (filtergraph, output_label)."""
+    """Build filter_complex for single-frame preview, downscaling BEFORE heavy filters."""
     src_w = _even(source_info.video.effective_width)
     src_h = _even(source_info.video.effective_height)
+    pw, ph, ratio = _compute_preview_size(src_w, src_h, max_preview_edge)
     hdr_chain = build_hdr_to_sdr_chain(source_info, params.hdr_tonemap)
+    scale_flags = "bilinear" if ratio < 0.99 else "lanczos"
 
     if mode == PreviewMode.SOURCE:
-        steps = [f"scale=w={src_w}:h={src_h}:flags=lanczos", "setsar=1"]
+        steps = [f"scale=w={pw}:h={ph}:flags={scale_flags}", "setsar=1"]
         if hdr_chain:
             steps.append(hdr_chain)
         steps.append("format=yuv420p")
-        base = "[0:v]" + ",".join(steps) + "[prev_base]"
-    elif mode == PreviewMode.MASK_ONLY:
-        mask_chain = _build_mask_luma_chain(source_info, mask_info, params)
-        base = f"{mask_chain};[mask_y]format=yuv420p[prev_base]"
-    elif mode == PreviewMode.MASK_OVERLAY:
+        return "[0:v]" + ",".join(steps) + "[prev_out]", "[prev_out]"
+
+    if mode == PreviewMode.MASK_ONLY:
+        mask_chain = _build_mask_luma_chain(pw, ph, mask_info, params, scale_ratio=ratio)
+        return f"{mask_chain};[mask_y]format=yuv420p[prev_out]", "[prev_out]"
+
+    if mode == PreviewMode.MASK_OVERLAY:
         work_fmt = ChromaPrecision.YUV420.value
-        src_steps = [f"scale=w={src_w}:h={src_h}:flags=lanczos", "setsar=1"]
+        src_steps = [f"scale=w={pw}:h={ph}:flags={scale_flags}", "setsar=1"]
         if hdr_chain:
             src_steps.append(hdr_chain)
         src_steps.extend([f"format={work_fmt}", "split=2[fg][tint_src]"])
         chains = [
             "[0:v]" + ",".join(src_steps),
-            # Tint masked-out audience region with vivid red/magenta for quick edge check
             "[tint_src]lut=u='clip(val*0.5+45,16,240)':v='clip(val*0.5+120,16,240)'[tinted]",
-            _build_mask_luma_chain(source_info, mask_info, params),
-            *_build_mask_yuv_chains(source_info, work_fmt),
-            "[tinted][fg][mask_yuv]maskedmerge[prev_base]",
+            _build_mask_luma_chain(pw, ph, mask_info, params, scale_ratio=ratio),
+            *_build_mask_yuv_chains(pw, ph, work_fmt),
+            "[tinted][fg][mask_yuv]maskedmerge[prev_out]",
         ]
-        base = ";".join(chains)
-    else:
-        base = build_composite_filtergraph(source_info, mask_info, params, out_label="prev_base")
+        return ";".join(chains), "[prev_out]"
 
-    if max_preview_edge > 0 and max(src_w, src_h) > max_preview_edge:
-        scale_expr = (
-            f"scale=w='if(gt(iw,ih),{max_preview_edge},-2)':"
-            f"h='if(gt(iw,ih),-2,{max_preview_edge})':flags=bilinear"
-        )
-        return f"{base};[prev_base]{scale_expr}[prev_out]", "[prev_out]"
-
-    return base, "[prev_base]"
+    graph = build_composite_filtergraph(
+        source_info,
+        mask_info,
+        params,
+        out_label="prev_out",
+        target_w=pw,
+        target_h=ph,
+        scale_ratio=ratio,
+    )
+    return graph, "[prev_out]"
 
 
 def build_scale_short_side_filter(short_side: int) -> str:

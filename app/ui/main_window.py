@@ -38,6 +38,7 @@ from app.core.command_builder import (
     resolve_output_specs,
 )
 from app.core.ffmpeg_env import FFmpegEnvironment, detect_ffmpeg_environment
+from app.core.live_compositor import render_live_sam_preview
 from app.core.preview_engine import PreviewEngine
 from app.core.prober import probe_media
 from app.core.render_runner import RenderRunner
@@ -47,6 +48,7 @@ from app.models.project_params import PreviewMode, VisualParams
 from app.models.render_job import RenderProgress
 from app.models.tracking import TrackPoint
 from app.ui.widgets.ai_track_panel import AiTrackPanel
+from app.ui.widgets.clickable_slider import ClickJumpSlider
 from app.ui.widgets.drop_zone import FileDropCard
 from app.ui.widgets.export_panel import ExportPanel
 from app.ui.widgets.log_drawer import LogDrawer
@@ -127,7 +129,10 @@ class MainWindow(QMainWindow):
         self._settings: AppSettings = load_settings()
         set_language(self._settings.language)
         self.setWindowTitle(tr("window_title"))
-        self.resize(1320, 860)
+        self.resize(
+            max(1024, int(self._settings.window_width)),
+            max(680, int(self._settings.window_height)),
+        )
         self.setMinimumSize(1024, 680)
         self._env: FFmpegEnvironment = detect_ffmpeg_environment(
             self._settings.ffmpeg_path, self._settings.ffprobe_path
@@ -138,6 +143,9 @@ class MainWindow(QMainWindow):
         self._last_output_paths: List[Path] = []
         self._track_points: List[TrackPoint] = []
         self._ai_tracking_active: bool = False
+        self._live_src_frame: Optional[QImage] = None
+        self._live_sam_mask: Optional[QImage] = None
+        self._live_sam_frame_idx: int = -1
 
         self._preview_engine = PreviewEngine(self)
         self._preview_engine.preview_started.connect(self._on_preview_started)
@@ -163,7 +171,7 @@ class MainWindow(QMainWindow):
 
         self._preview_debounce = QTimer(self)
         self._preview_debounce.setSingleShot(True)
-        self._preview_debounce.setInterval(260)
+        self._preview_debounce.setInterval(150)
         self._preview_debounce.timeout.connect(self._trigger_preview_now)
 
         self._build_ui()
@@ -219,9 +227,9 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(top_bar)
 
         # Main splitter: Left preview (58%) / Right controls (42%)
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.setHandleWidth(6)
-        root_layout.addWidget(splitter, 1)
+        self._splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._splitter.setHandleWidth(6)
+        root_layout.addWidget(self._splitter, 1)
 
         # --- Left pane: Preview & Timeline ---
         left_pane = QWidget()
@@ -292,8 +300,10 @@ class MainWindow(QMainWindow):
         self._time_cur_lbl = QLabel("00:00.00")
         self._time_cur_lbl.setFixedWidth(68)
         self._time_cur_lbl.setStyleSheet("font-family: Consolas, monospace; background: transparent;")
-        self._timeline_slider = QSlider(Qt.Orientation.Horizontal)
+        self._timeline_slider = ClickJumpSlider(Qt.Orientation.Horizontal)
         self._timeline_slider.setRange(0, 1000)
+        self._timeline_slider.setSingleStep(100)
+        self._timeline_slider.setPageStep(1000)
         self._timeline_slider.setEnabled(False)
         self._timeline_slider.valueChanged.connect(self._on_timeline_moved)
         self._time_dur_lbl = QLabel("00:00.00")
@@ -308,12 +318,22 @@ class MainWindow(QMainWindow):
 
         ctrl_row = QHBoxLayout()
         self._step_back_btn = QPushButton("-1s")
-        self._step_back_btn.setFixedWidth(48)
+        self._step_back_btn.setFixedWidth(44)
         self._step_back_btn.setEnabled(False)
         self._step_back_btn.clicked.connect(lambda: self._step_timeline(-1.0))
 
+        self._step_prev_f_btn = QPushButton("-1f")
+        self._step_prev_f_btn.setFixedWidth(42)
+        self._step_prev_f_btn.setEnabled(False)
+        self._step_prev_f_btn.clicked.connect(lambda: self._step_frames(-1))
+
+        self._step_next_f_btn = QPushButton("+1f")
+        self._step_next_f_btn.setFixedWidth(42)
+        self._step_next_f_btn.setEnabled(False)
+        self._step_next_f_btn.clicked.connect(lambda: self._step_frames(1))
+
         self._step_fwd_btn = QPushButton("+1s")
-        self._step_fwd_btn.setFixedWidth(48)
+        self._step_fwd_btn.setFixedWidth(44)
         self._step_fwd_btn.setEnabled(False)
         self._step_fwd_btn.clicked.connect(lambda: self._step_timeline(1.0))
 
@@ -328,6 +348,8 @@ class MainWindow(QMainWindow):
         self._preview_info_lbl.setObjectName("MutedText")
 
         ctrl_row.addWidget(self._step_back_btn)
+        ctrl_row.addWidget(self._step_prev_f_btn)
+        ctrl_row.addWidget(self._step_next_f_btn)
         ctrl_row.addWidget(self._step_fwd_btn)
         ctrl_row.addSpacing(8)
         ctrl_row.addWidget(self._refresh_btn)
@@ -337,7 +359,7 @@ class MainWindow(QMainWindow):
         tl_layout.addLayout(ctrl_row)
 
         left_layout.addWidget(timeline_card)
-        splitter.addWidget(left_pane)
+        self._splitter.addWidget(left_pane)
 
         # --- Right pane: Scrollable Controls ---
         scroll = QScrollArea()
@@ -401,8 +423,11 @@ class MainWindow(QMainWindow):
 
         right_layout.addStretch()
         scroll.setWidget(right_container)
-        splitter.addWidget(scroll)
-        splitter.setSizes([740, 560])
+        self._splitter.addWidget(scroll)
+        self._splitter.setSizes([
+            max(320, int(self._settings.splitter_left)),
+            max(320, int(self._settings.splitter_right)),
+        ])
 
     def _apply_saved_settings(self) -> None:
         self._auto_preview_chk.setChecked(self._settings.auto_preview)
@@ -429,14 +454,23 @@ class MainWindow(QMainWindow):
         self._settings.bg_saturation = vp.bg_saturation
         if ep.output_dir:
             self._settings.last_output_dir = ep.output_dir
+        self._settings.window_maximized = self.isMaximized()
+        geom = self.normalGeometry() if self.isMaximized() else self.geometry()
+        if geom.width() >= 640 and geom.height() >= 480:
+            self._settings.window_width = geom.width()
+            self._settings.window_height = geom.height()
+        sizes = self._splitter.sizes()
+        if len(sizes) == 2 and sizes[0] > 100 and sizes[1] > 100:
+            self._settings.splitter_left = sizes[0]
+            self._settings.splitter_right = sizes[1]
         save_settings(self._settings)
 
     def closeEvent(self, event) -> None:
         if self._render_runner.is_running:
             reply = QMessageBox.question(
                 self,
-                "算圖進行中",
-                "目前正在進行影片合成，確定要取消並關閉程式嗎？",
+                tr("msg_closing_title"),
+                tr("msg_closing_body"),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
@@ -522,12 +556,14 @@ class MainWindow(QMainWindow):
 
     def _load_source_file(self, path: str) -> None:
         if not self._env.ffprobe_path:
-            QMessageBox.warning(self, "找不到 ffprobe", self._env.error or "請先設定 ffprobe 路徑。")
+            QMessageBox.warning(
+                self, tr("msg_no_ffprobe_title"), self._env.error or tr("msg_no_ffprobe_body")
+            )
             return
         try:
             info = probe_media(self._env.ffprobe_path, path)
         except Exception as exc:
-            QMessageBox.critical(self, "讀取原片失敗", str(exc))
+            QMessageBox.critical(self, tr("msg_load_src_err"), str(exc))
             return
 
         self._source_info = info
@@ -547,6 +583,8 @@ class MainWindow(QMainWindow):
         self._timeline_slider.blockSignals(False)
         self._timeline_slider.setEnabled(True)
         self._step_back_btn.setEnabled(True)
+        self._step_prev_f_btn.setEnabled(True)
+        self._step_next_f_btn.setEnabled(True)
         self._step_fwd_btn.setEnabled(True)
         self._time_dur_lbl.setText(format_duration(info.duration))
         self._time_cur_lbl.setText(format_duration(self._current_timestamp()))
@@ -557,12 +595,14 @@ class MainWindow(QMainWindow):
 
     def _load_mask_file(self, path: str) -> None:
         if not self._env.ffprobe_path:
-            QMessageBox.warning(self, "找不到 ffprobe", self._env.error or "請先設定 ffprobe 路徑。")
+            QMessageBox.warning(
+                self, tr("msg_no_ffprobe_title"), self._env.error or tr("msg_no_ffprobe_body")
+            )
             return
         try:
             info = probe_media(self._env.ffprobe_path, path)
         except Exception as exc:
-            QMessageBox.critical(self, "讀取遮罩失敗", str(exc))
+            QMessageBox.critical(self, tr("msg_load_mask_err"), str(exc))
             return
 
         self._mask_info = info
@@ -633,6 +673,8 @@ class MainWindow(QMainWindow):
 
     def _on_timeline_moved(self, _val: int) -> None:
         self._time_cur_lbl.setText(format_duration(self._current_timestamp()))
+        self._live_sam_mask = None
+        self._live_sam_frame_idx = -1
         self._canvas.set_ai_mask_grayscale(None)
         self._sync_points_ui()
         self._schedule_preview()
@@ -642,8 +684,16 @@ class MainWindow(QMainWindow):
         new_ms = max(0, min(self._timeline_slider.maximum(), new_ms))
         self._timeline_slider.setValue(new_ms)
 
+    def _step_frames(self, delta_frames: int) -> None:
+        if not self._source_info:
+            return
+        fps = self._source_info.video.fps if self._source_info.video.fps > 0 else 60.0
+        self._step_timeline(delta_frames / fps)
+
     def _set_preview_mode(self, mode: PreviewMode) -> None:
         self._preview_mode = mode
+        if self._try_render_live_sam_composite():
+            return
         self._schedule_preview(immediate=True)
 
     def _on_fit_clicked(self) -> None:
@@ -665,7 +715,44 @@ class MainWindow(QMainWindow):
 
     def _on_visual_params_changed(self) -> None:
         self._update_command_preview()
+        if self._try_render_live_sam_composite():
+            return
         self._schedule_preview()
+
+    def _try_render_live_sam_composite(self) -> bool:
+        """If in AI mark mode with a live SAM mask on current frame, render instant preview in memory."""
+        if (
+            not self._ai_panel.is_mark_mode()
+            or self._live_src_frame is None
+            or self._live_sam_mask is None
+            or self._live_sam_frame_idx != self._current_frame_idx()
+            or self._source_info is None
+        ):
+            return False
+
+        if self._preview_mode == PreviewMode.MASK_OVERLAY:
+            # Show clean source + translucent cyan SAM mask (click-friendly default)
+            self._canvas.set_image(
+                self._live_src_frame,
+                badge_text=f"{self._live_src_frame.width()}×{self._live_src_frame.height()} · Live AI",
+            )
+            self._canvas.set_ai_mask_grayscale(self._live_sam_mask)
+            return True
+
+        # Render live Composite / Mask Only / Source instantly (~30ms) with current sliders!
+        rendered = render_live_sam_preview(
+            src_qimg=self._live_src_frame,
+            mask_qimg=self._live_sam_mask,
+            params=self._param_panel.get_params(),
+            mode=self._preview_mode,
+            source_full_width=self._source_info.video.effective_width,
+        )
+        self._canvas.set_ai_mask_grayscale(None)
+        self._canvas.set_image(
+            rendered,
+            badge_text=f"{rendered.width()}×{rendered.height()} · Live AI",
+        )
+        return True
 
     def _schedule_preview(self, immediate: bool = False) -> None:
         if not self._env.ffmpeg_path or not self._source_info:
@@ -694,8 +781,8 @@ class MainWindow(QMainWindow):
             self._preview_engine.request_preview(cmd)
             return
 
-        # Fast 1600px max-edge in Fit mode; full native 4K in 100% inspection mode
-        max_edge = 1600 if self._canvas.is_fit_mode else 0
+        # Fast 1280px max-edge in Fit mode (9x faster than 4K); full native 4K in 100% mode
+        max_edge = 1280 if self._canvas.is_fit_mode else 0
         cmd = build_preview_command(
             ffmpeg_path=self._env.ffmpeg_path,
             source_info=self._source_info,
@@ -712,6 +799,8 @@ class MainWindow(QMainWindow):
 
     def _on_preview_ready(self, image: QImage, elapsed_ms: float) -> None:
         res_note = f"{image.width()}×{image.height()}"
+        if self._ai_panel.is_mark_mode() or self._mask_info is None:
+            self._live_src_frame = image
         self._canvas.set_image(image, badge_text=f"{res_note} · {elapsed_ms:.0f} ms")
         self._preview_info_lbl.setText(tr("preview_elapsed", ms=elapsed_ms))
         # If in mark mode and current frame already has points, refresh SAM 2.1 overlay
@@ -774,13 +863,17 @@ class MainWindow(QMainWindow):
         self._ai_panel.update_points_summary(len(self._track_points), num_objs, num_frames)
 
     def _request_ai_single_mask(self) -> None:
-        img = self._canvas.current_image
+        img = self._live_src_frame or self._canvas.current_image
         if img is None or img.isNull():
             return
         cur_f = self._current_frame_idx()
         cur_pts = [p for p in self._track_points if p.frame_idx == cur_f]
         if not cur_pts:
+            self._live_sam_mask = None
+            self._live_sam_frame_idx = -1
             self._canvas.set_ai_mask_grayscale(None)
+            if self._live_src_frame is not None:
+                self._canvas.set_image(self._live_src_frame)
             return
         self._ai_panel.set_status_message(tr("ai_predicting"))
         self._ai_controller.predict_frame(
@@ -793,7 +886,9 @@ class MainWindow(QMainWindow):
 
     def _on_ai_single_mask_ready(self, mask_qimg: QImage, frame_idx: int) -> None:
         if frame_idx == self._current_frame_idx() and self._ai_panel.is_mark_mode():
-            self._canvas.set_ai_mask_grayscale(mask_qimg)
+            self._live_sam_mask = mask_qimg
+            self._live_sam_frame_idx = frame_idx
+            self._try_render_live_sam_composite()
             self._ai_panel.set_status_message(tr("ai_mask_updated"))
 
     def _on_ai_single_mask_failed(self, err: str) -> None:
@@ -851,7 +946,7 @@ class MainWindow(QMainWindow):
         self._log_drawer.append_log(f"[AI Track Error] {err}")
         self._log_drawer.set_expanded(True)
         self._update_ready_state()
-        QMessageBox.critical(self, "AI Tracking Error", err)
+        QMessageBox.critical(self, tr("msg_ai_err"), err)
 
     def _start_render(self) -> None:
         if not self._env.ffmpeg_path or not self._source_info or not self._mask_info:
@@ -870,8 +965,8 @@ class MainWindow(QMainWindow):
             names = "\n".join(p.name for p in existing)
             reply = QMessageBox.question(
                 self,
-                "檔案已存在",
-                f"以下輸出檔案已存在，是否覆蓋？\n\n{names}",
+                tr("msg_overwrite_title"),
+                tr("msg_overwrite_body", names=names),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
@@ -929,7 +1024,7 @@ class MainWindow(QMainWindow):
         self._update_ready_state()
         self._export_panel.set_finished_status(tr("status_failed"))
         self._log_drawer.set_expanded(True)
-        QMessageBox.critical(self, "Render Error", message)
+        QMessageBox.critical(self, tr("msg_render_err"), message)
 
     def _open_output_dir(self) -> None:
         if not self._last_output_paths:

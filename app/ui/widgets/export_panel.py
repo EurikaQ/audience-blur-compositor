@@ -234,7 +234,7 @@ class ExportPanel(QFrame):
         self.export_params_changed.emit()
 
     def _browse_dir(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(self, "選擇輸出資料夾", self._dir_edit.text())
+        chosen = QFileDialog.getExistingDirectory(self, tr("dlg_choose_out_dir"), self._dir_edit.text())
         if chosen:
             self._dir_edit.setText(chosen)
 

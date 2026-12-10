@@ -18,6 +18,11 @@ class AppSettings:
     mask_expand: float = 0.0
     bg_dimming: float = 0.0
     bg_saturation: float = 0.0
+    window_width: int = 1320
+    window_height: int = 860
+    window_maximized: bool = False
+    splitter_left: int = 740
+    splitter_right: int = 560
 
 
 def load_settings(path: Path = SETTINGS_FILE) -> AppSettings:
