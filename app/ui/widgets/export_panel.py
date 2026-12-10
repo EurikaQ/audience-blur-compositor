@@ -296,3 +296,10 @@ class ExportPanel(QFrame):
 
     def set_open_dir_enabled(self, enabled: bool) -> None:
         self._open_dir_btn.setEnabled(enabled)
+
+    def reset_for_new_source(self) -> None:
+        """Reset progress, base filename, and status when switching to a new source video."""
+        self._name_edit.clear()
+        self._progress_bar.setValue(0)
+        self._telemetry_lbl.setText(tr("status_idle"))
+        self._open_dir_btn.setEnabled(False)

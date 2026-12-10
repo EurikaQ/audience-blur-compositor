@@ -218,6 +218,22 @@ class AiTrackPanel(QFrame):
         self._has_source = has_source
         self._refresh_buttons()
 
+    def reset_for_new_source(self) -> None:
+        """Reset objects, mark mode, and status when a new source video is loaded."""
+        self._mark_btn.blockSignals(True)
+        self._mark_btn.setChecked(False)
+        self._mark_btn.blockSignals(False)
+        self._num_objects = 1
+        self._obj_combo.blockSignals(True)
+        self._obj_combo.clear()
+        self._obj_combo.addItem(tr("obj_member", n=1), 1)
+        self._obj_combo.blockSignals(False)
+        self._progress_bar.setValue(0)
+        self._progress_bar.hide()
+        self._track_msg_lbl.setText("")
+        self._track_msg_lbl.hide()
+        self.update_points_summary(0, 0, 0, 0)
+
     def update_points_summary(
         self,
         num_points: int,

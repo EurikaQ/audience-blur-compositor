@@ -569,12 +569,24 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, tr("msg_load_src_err"), str(exc))
             return
 
+        self._preview_engine.cancel()
         self._source_info = info
         self._source_card.set_media_info(info)
+
+        # Clear previous video's matte, tracking points, live AI cache, and export progress
+        self._mask_info = None
+        self._mask_card.set_media_info(None)
+        self._last_output_paths = []
+        self._live_src_frame = None
+        self._live_sam_mask = None
+        self._live_sam_frame_idx = -1
         self._track_points.clear()
+        self._canvas.set_mark_mode(False)
         self._canvas.set_frame_points([])
         self._canvas.set_ai_mask_grayscale(None)
+        self._ai_panel.reset_for_new_source()
         self._ai_panel.set_has_source(True)
+        self._export_panel.reset_for_new_source()
         self._sync_points_ui()
 
         # Configure timeline to source duration

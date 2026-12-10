@@ -86,7 +86,9 @@ def _resolve_binary(custom_path: str, name: str, sibling_of: Optional[str] = Non
         PROJECT_ROOT / "bin" / bin_name,
         PROJECT_ROOT / bin_name,
     ]
-    if sys.platform == "darwin":
+    if sys.platform == "win32":
+        candidates.append(Path.home() / "AppData" / "Local" / "Microsoft" / "WinGet" / "Links" / bin_name)
+    elif sys.platform == "darwin":
         candidates.extend([
             Path("/opt/homebrew/bin") / name,
             Path("/usr/local/bin") / name,

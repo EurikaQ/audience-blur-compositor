@@ -8,25 +8,35 @@ echo   Audience Blur Compositor - One-Click Installer
 echo ============================================================
 echo.
 
-:: 1. Check Python
-where python >nul 2>&1
-if errorlevel 1 (
-    echo [ERROR] Python not found!
-    echo Please install Python 3.11 or 3.12 from https://www.python.org/downloads/
+:: 1. Find a real Python 3.10+ executable (avoid WindowsApps Store stub)
+set "PY_CMD="
+python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+if !errorlevel!==0 (
+    set "PY_CMD=python"
+) else (
+    py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+    if !errorlevel!==0 (
+        set "PY_CMD=py -3"
+    )
+)
+
+if "!PY_CMD!"=="" (
+    echo [ERROR] Python 3.10 - 3.13 not found!
+    echo Please install Python 3.12 from https://www.python.org/downloads/
     echo (Make sure to check "Add python.exe to PATH" during installation)
     echo.
     pause
     exit /b 1
 )
 
-for /f "tokens=*" %%v in ('python --version 2^>^&1') do echo [OK] Found %%v
+for /f "tokens=*" %%v in ('!PY_CMD! --version 2^>^&1') do echo [OK] Found %%v
 
 :: 2. Create virtual environment
 if not exist ".venv\Scripts\python.exe" (
     echo.
     echo [1/4] Creating virtual environment (.venv)...
-    python -m venv .venv
-    if errorlevel 1 (
+    !PY_CMD! -m venv .venv
+    if !errorlevel! neq 0 (
         echo [ERROR] Failed to create .venv.
         pause
         exit /b 1
@@ -36,30 +46,31 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 echo.
-echo [2/4] Upgrading pip and installing UI + AI packages...
+echo [2/4] Upgrading pip and installing PyTorch (MUST install before transformers/accelerate)...
 ".venv\Scripts\python.exe" -m pip install --upgrade pip
-".venv\Scripts\python.exe" -m pip install -e ".[ai]"
-if errorlevel 1 (
-    echo [ERROR] Failed to install core packages.
+
+where nvidia-smi >nul 2>&1
+if !errorlevel!==0 (
+    for /f "tokens=*" %%g in ('nvidia-smi --query-gpu=name --format=csv,noheader 2^>nul') do echo [OK] NVIDIA GPU detected: %%g
+    echo Installing PyTorch with CUDA 12.6 acceleration (approx. 2.6 GB)...
+    ".venv\Scripts\python.exe" -m pip install --upgrade torch torchvision --index-url https://download.pytorch.org/whl/cu126
+) else (
+    echo [INFO] No NVIDIA GPU detected. Installing CPU version of PyTorch...
+    ".venv\Scripts\python.exe" -m pip install --upgrade torch torchvision
+)
+
+if !errorlevel! neq 0 (
+    echo [ERROR] Failed to install PyTorch.
     pause
     exit /b 1
 )
 
-:: 3. Detect NVIDIA GPU and install appropriate PyTorch build
+:: 3. Install UI and SAM 2.1 AI packages
 echo.
-echo [3/4] Checking GPU for PyTorch installation...
-where nvidia-smi >nul 2>&1
-if %errorlevel%==0 (
-    for /f "tokens=*" %%g in ('nvidia-smi --query-gpu=name --format=csv,noheader 2^>nul') do echo [OK] NVIDIA GPU detected: %%g
-    echo Installing PyTorch with CUDA 12.6 acceleration (approx. 2.6 GB)...
-    ".venv\Scripts\python.exe" -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
-) else (
-    echo [INFO] No NVIDIA GPU detected. Installing CPU version of PyTorch...
-    ".venv\Scripts\python.exe" -m pip install torch torchvision
-)
-
-if errorlevel 1 (
-    echo [ERROR] Failed to install PyTorch.
+echo [3/4] Installing PySide6 UI and SAM 2.1 packages...
+".venv\Scripts\python.exe" -m pip install -e ".[ai]"
+if !errorlevel! neq 0 (
+    echo [ERROR] Failed to install core packages.
     pause
     exit /b 1
 )
@@ -69,15 +80,17 @@ echo.
 echo [4/4] Checking FFmpeg...
 if exist "bin\ffmpeg.exe" (
     echo [OK] Found bundled bin\ffmpeg.exe
+) else if exist "%LOCALAPPDATA%\Microsoft\WinGet\Links\ffmpeg.exe" (
+    echo [OK] Found WinGet FFmpeg.
 ) else (
     where ffmpeg >nul 2>&1
     if !errorlevel!==0 (
         echo [OK] Found FFmpeg in system PATH.
     ) else (
         echo [WARN] FFmpeg not found in bin\ or system PATH.
-        echo Attempting to install FFmpeg via winget...
         where winget >nul 2>&1
         if !errorlevel!==0 (
+            echo Installing FFmpeg via winget...
             winget install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements
         ) else (
             echo Please download FFmpeg and place ffmpeg.exe + ffprobe.exe into the "bin" folder.
