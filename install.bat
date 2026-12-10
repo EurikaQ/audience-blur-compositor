@@ -8,64 +8,70 @@ echo   Audience Blur Compositor - One-Click Installer
 echo ============================================================
 echo.
 
-:: 1. Find a real Python 3.10+ executable (avoid WindowsApps Store stub)
+REM 1. Find a real Python 3.10+ executable (avoid WindowsApps Store stub)
 set "PY_CMD="
 python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
 if !errorlevel!==0 (
     set "PY_CMD=python"
-) else (
-    py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
-    if !errorlevel!==0 (
-        set "PY_CMD=py -3"
-    )
+    goto :python_found
 )
 
-if "!PY_CMD!"=="" (
-    echo [ERROR] Python 3.10 - 3.13 not found!
-    echo Please install Python 3.12 from https://www.python.org/downloads/
-    echo (Make sure to check "Add python.exe to PATH" during installation)
-    echo.
+py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+if !errorlevel!==0 (
+    set "PY_CMD=py -3"
+    goto :python_found
+)
+
+echo [ERROR] Python 3.10 - 3.13 not found!
+echo Please install Python 3.12 from https://www.python.org/downloads/
+echo Make sure to check "Add python.exe to PATH" during installation.
+echo.
+pause
+exit /b 1
+
+:python_found
+for /f "tokens=*" %%v in ('!PY_CMD! --version 2^>^&1') do echo [OK] Found %%v
+
+REM 2. Create virtual environment
+if exist ".venv\Scripts\python.exe" (
+    echo [1/4] Using existing .venv
+    goto :venv_ready
+)
+
+echo.
+echo [1/4] Creating virtual environment .venv...
+!PY_CMD! -m venv .venv
+if !errorlevel! neq 0 (
+    echo [ERROR] Failed to create .venv.
     pause
     exit /b 1
 )
 
-for /f "tokens=*" %%v in ('!PY_CMD! --version 2^>^&1') do echo [OK] Found %%v
-
-:: 2. Create virtual environment
-if not exist ".venv\Scripts\python.exe" (
-    echo.
-    echo [1/4] Creating virtual environment (.venv)...
-    !PY_CMD! -m venv .venv
-    if !errorlevel! neq 0 (
-        echo [ERROR] Failed to create .venv.
-        pause
-        exit /b 1
-    )
-) else (
-    echo [1/4] Using existing .venv
-)
-
+:venv_ready
 echo.
-echo [2/4] Upgrading pip and installing PyTorch (MUST install before transformers/accelerate)...
+echo [2/4] Upgrading pip and installing PyTorch...
 ".venv\Scripts\python.exe" -m pip install --upgrade pip
 
 where nvidia-smi >nul 2>&1
-if !errorlevel!==0 (
-    for /f "tokens=*" %%g in ('nvidia-smi --query-gpu=name --format=csv,noheader 2^>nul') do echo [OK] NVIDIA GPU detected: %%g
-    echo Installing PyTorch with CUDA 12.6 acceleration (approx. 2.6 GB)...
-    ".venv\Scripts\python.exe" -m pip install --upgrade torch torchvision --index-url https://download.pytorch.org/whl/cu126
-) else (
-    echo [INFO] No NVIDIA GPU detected. Installing CPU version of PyTorch...
-    ".venv\Scripts\python.exe" -m pip install --upgrade torch torchvision
-)
+if !errorlevel!==0 goto :install_cuda_torch
 
+echo [INFO] No NVIDIA GPU detected. Installing CPU version of PyTorch...
+".venv\Scripts\python.exe" -m pip install --upgrade torch torchvision
+goto :check_torch_err
+
+:install_cuda_torch
+for /f "tokens=*" %%g in ('nvidia-smi --query-gpu=name --format=csv^,noheader 2^>nul') do echo [OK] NVIDIA GPU detected: %%g
+echo Installing PyTorch with CUDA 12.6 acceleration...
+".venv\Scripts\python.exe" -m pip install --upgrade torch torchvision --index-url https://download.pytorch.org/whl/cu126
+
+:check_torch_err
 if !errorlevel! neq 0 (
     echo [ERROR] Failed to install PyTorch.
     pause
     exit /b 1
 )
 
-:: 3. Install UI and SAM 2.1 AI packages
+REM 3. Install UI and SAM 2.1 AI packages
 echo.
 echo [3/4] Installing PySide6 UI and SAM 2.1 packages...
 ".venv\Scripts\python.exe" -m pip install -e ".[ai]"
@@ -75,29 +81,33 @@ if !errorlevel! neq 0 (
     exit /b 1
 )
 
-:: 4. Check FFmpeg
+REM 4. Check FFmpeg
 echo.
 echo [4/4] Checking FFmpeg...
 if exist "bin\ffmpeg.exe" (
     echo [OK] Found bundled bin\ffmpeg.exe
-) else if exist "%LOCALAPPDATA%\Microsoft\WinGet\Links\ffmpeg.exe" (
+    goto :done
+)
+if exist "%LOCALAPPDATA%\Microsoft\WinGet\Links\ffmpeg.exe" (
     echo [OK] Found WinGet FFmpeg.
-) else (
-    where ffmpeg >nul 2>&1
-    if !errorlevel!==0 (
-        echo [OK] Found FFmpeg in system PATH.
-    ) else (
-        echo [WARN] FFmpeg not found in bin\ or system PATH.
-        where winget >nul 2>&1
-        if !errorlevel!==0 (
-            echo Installing FFmpeg via winget...
-            winget install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements
-        ) else (
-            echo Please download FFmpeg and place ffmpeg.exe + ffprobe.exe into the "bin" folder.
-        )
-    )
+    goto :done
+)
+where ffmpeg >nul 2>&1
+if !errorlevel!==0 (
+    echo [OK] Found FFmpeg in system PATH.
+    goto :done
 )
 
+echo [WARN] FFmpeg not found in bin\ or system PATH.
+where winget >nul 2>&1
+if !errorlevel!==0 (
+    echo Installing FFmpeg via winget...
+    winget install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements
+) else (
+    echo Please download FFmpeg and place ffmpeg.exe and ffprobe.exe into the "bin" folder.
+)
+
+:done
 echo.
 echo ============================================================
 echo   Installation Complete!
