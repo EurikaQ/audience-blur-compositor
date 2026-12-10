@@ -89,6 +89,10 @@ class _SliderRow(QWidget):
     def set_label_text(self, text: str) -> None:
         self._label.setText(text)
 
+    def set_tooltip_text(self, text: str) -> None:
+        self._label.setToolTip(text)
+        self._slider.setToolTip(text)
+
     def reset(self) -> None:
         self.set_value(self._default)
 
@@ -192,12 +196,19 @@ class ParamPanel(QFrame):
         self._title_lbl.setText(tr("sec2_title"))
         self._reset_btn.setText(tr("btn_reset_defaults"))
         self._blur.set_label_text(tr("lbl_blur"))
+        self._blur.set_tooltip_text(tr("tip_blur"))
         self._feather.set_label_text(tr("lbl_feather"))
+        self._feather.set_tooltip_text(tr("tip_feather"))
         self._expand.set_label_text(tr("lbl_expand"))
+        self._expand.set_tooltip_text(tr("tip_expand"))
         self._dimming.set_label_text(tr("lbl_dimming"))
+        self._dimming.set_tooltip_text(tr("tip_dimming"))
         self._saturation.set_label_text(tr("lbl_saturation"))
+        self._saturation.set_tooltip_text(tr("tip_saturation"))
         self._invert_chk.setText(tr("chk_invert_mask"))
+        self._invert_chk.setToolTip(tr("tip_invert"))
         self._hdr_chk.setText(tr("chk_hdr_tonemap"))
+        self._hdr_chk.setToolTip(tr("tip_hdr"))
         self._range_lbl.setText(tr("lbl_mask_range"))
         for i, key in enumerate(("range_auto", "range_force", "range_none")):
             self._range_combo.setItemText(i, tr(key))
