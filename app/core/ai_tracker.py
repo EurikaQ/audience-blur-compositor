@@ -1,4 +1,5 @@
 import io
+import os
 import subprocess
 import time
 from collections import defaultdict
@@ -163,10 +164,18 @@ class Sam2TrackerEngine:
         if status_cb:
             status_cb(tr("ai_loading_model", name=model_size.name))
 
-        self._processor = Sam2VideoProcessor.from_pretrained(model_id)
-        self._model = Sam2VideoModel.from_pretrained(model_id).to(
-            self._device, dtype=self._dtype
-        )
+        try:
+            self._processor = Sam2VideoProcessor.from_pretrained(model_id)
+            self._model = Sam2VideoModel.from_pretrained(model_id).to(
+                self._device, dtype=self._dtype
+            )
+        except Exception:
+            # Fallback: disable hf_xet (which can fail behind certain firewalls/antivirus) and retry via HTTPS
+            os.environ["HF_HUB_DISABLE_XET"] = "1"
+            self._processor = Sam2VideoProcessor.from_pretrained(model_id)
+            self._model = Sam2VideoModel.from_pretrained(model_id).to(
+                self._device, dtype=self._dtype
+            )
         self._model.eval()
         self._loaded_model_id = model_id
 
@@ -304,7 +313,7 @@ class Sam2TrackerEngine:
             "-nostdin",
             "-i", str(source_info.path),
             "-vf", ",".join(dec_vf),
-            "-vsync", "0",
+            "-fps_mode", "passthrough",
             "-f", "rawvideo",
             "-pix_fmt", "rgb24",
             "pipe:1",
@@ -381,8 +390,13 @@ class Sam2TrackerEngine:
                 else:
                     anchor_img = img
 
-            if cancelled or anchor_img is None:
+            if cancelled:
                 return None
+            if anchor_img is None:
+                dec_err = (dec_proc.stderr.read() or b"").decode("utf-8", errors="replace").strip()
+                raise RuntimeError(
+                    f"FFmpeg 無法解碼影片影格（anchor={anchor_frame}）：{dec_err or 'EOF'}"
+                )
 
             # Step 2: Backward pass (anchor_frame -> 0) if anchor_frame > 0
             if anchor_frame > 0 and pre_frames_jpeg:

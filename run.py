@@ -1,5 +1,13 @@
+import os
 import sys
 from pathlib import Path
+
+# Prevent crashes in libraries (tqdm / huggingface_hub) when launched via pythonw.exe (no console)
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 from PySide6.QtWidgets import QApplication
 

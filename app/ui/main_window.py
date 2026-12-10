@@ -939,9 +939,15 @@ class MainWindow(QMainWindow):
     def _on_ai_single_mask_failed(self, err: str) -> None:
         self._ai_panel.set_status_message(f"{tr('ai_track_failed')}: {err}")
         self._log_drawer.append_log(f"[AI Preview Error] {err}")
+        self._log_drawer.set_expanded(True)
 
     def _start_ai_tracking(self) -> None:
-        if not self._env.ffmpeg_path or not self._source_info or not self._track_points:
+        if not self._env.ffmpeg_path:
+            QMessageBox.warning(
+                self, tr("msg_no_ffprobe_title"), self._env.error or tr("msg_no_ffprobe_body")
+            )
+            return
+        if not self._source_info or not self._track_points:
             return
         ep = self._export_panel.get_params()
         out_dir = Path(ep.output_dir) if ep.output_dir else self._source_info.path.parent
@@ -949,6 +955,9 @@ class MainWindow(QMainWindow):
 
         self._ai_tracking_active = True
         self._ai_panel.set_running(True)
+        self._ai_panel.set_status_message(
+            tr("ai_loading_model", name=self._ai_panel.selected_model_size().name)
+        )
         self._update_ready_state()
         self._log_drawer.append_log(
             f"=== 開始 SAM 2.1 AI 全片追蹤 → {matte_path.name} ==="

@@ -82,7 +82,7 @@ class AiTrackPanel(QFrame):
         self._undo_btn.clicked.connect(self.undo_point_requested.emit)
 
         self._clear_btn = QPushButton()
-        self._clear_btn.setFixedWidth(62)
+        self._clear_btn.setFixedWidth(74)
         self._clear_btn.clicked.connect(self.clear_points_requested.emit)
 
         obj_row.addWidget(self._obj_lbl)
@@ -146,6 +146,7 @@ class AiTrackPanel(QFrame):
 
         self._track_msg_lbl = QLabel("")
         self._track_msg_lbl.setObjectName("MutedText")
+        self._track_msg_lbl.setWordWrap(True)
         self._track_msg_lbl.hide()
         layout.addWidget(self._track_msg_lbl)
 
