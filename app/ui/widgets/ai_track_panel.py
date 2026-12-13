@@ -1,5 +1,6 @@
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -132,6 +133,10 @@ class AiTrackPanel(QFrame):
         model_row.addWidget(self._model_combo, 1)
         layout.addLayout(model_row)
 
+        self._fast_stride_chk = QCheckBox()
+        self._fast_stride_chk.setChecked(False)
+        layout.addWidget(self._fast_stride_chk)
+
         self._last_pts_counts = (0, 0, 0, 0)
         install_no_wheel(self._obj_combo, self._model_combo)
         self._points_summary_lbl = QLabel()
@@ -191,6 +196,8 @@ class AiTrackPanel(QFrame):
         for i, key in enumerate(model_keys):
             if i < self._model_combo.count():
                 self._model_combo.setItemText(i, tr(key))
+        self._fast_stride_chk.setText(tr("chk_ai_fast_stride"))
+        self._fast_stride_chk.setToolTip(tr("tip_ai_fast_stride"))
         self._track_btn.setText(tr("btn_start_track"))
         self._cancel_btn.setText(tr("btn_cancel_track"))
         self.update_points_summary(*self._last_pts_counts)
@@ -205,6 +212,28 @@ class AiTrackPanel(QFrame):
 
     def selected_model_size(self) -> Sam2ModelSize:
         return Sam2ModelSize(self._model_combo.currentData())
+
+    def set_model_size(self, model_val: str) -> None:
+        try:
+            idx = self._model_combo.findData(Sam2ModelSize(model_val))
+            if idx >= 0:
+                self._model_combo.setCurrentIndex(idx)
+        except ValueError:
+            pass
+
+    def is_fast_stride(self) -> bool:
+        return self._fast_stride_chk.isChecked()
+
+    def set_fast_stride(self, enabled: bool) -> None:
+        self._fast_stride_chk.setChecked(bool(enabled))
+
+    def reset_objects(self) -> None:
+        """Reset object selector dropdown back to Subject 1."""
+        self._num_objects = 1
+        self._obj_combo.blockSignals(True)
+        self._obj_combo.clear()
+        self._obj_combo.addItem(tr("obj_member", n=1), 1)
+        self._obj_combo.blockSignals(False)
 
     def is_mark_mode(self) -> bool:
         return self._mark_btn.isChecked()
@@ -264,10 +293,15 @@ class AiTrackPanel(QFrame):
         self._running = running
         self._progress_bar.setVisible(running)
         if running:
-            self._progress_bar.setValue(0)
+            # Show indeterminate marquee animation while loading/downloading model weights
+            self._progress_bar.setRange(0, 0)
             self._track_msg_lbl.setVisible(True)
+        else:
+            self._progress_bar.setRange(0, 1000)
+            self._progress_bar.setValue(0)
         self._mark_btn.setEnabled(not running and self._has_source and self._ai_available)
         self._model_combo.setEnabled(not running)
+        self._fast_stride_chk.setEnabled(not running)
         self._obj_combo.setEnabled(not running)
         self._add_obj_btn.setEnabled(not running)
         self._undo_btn.setEnabled(not running)
@@ -276,8 +310,11 @@ class AiTrackPanel(QFrame):
         self._refresh_buttons()
 
     def update_progress(self, done: int, total: int, fps: float, msg: str) -> None:
-        ratio = min(1.0, done / max(1, total))
-        self._progress_bar.setValue(int(round(ratio * 1000)))
+        if done > 0:
+            if self._progress_bar.maximum() == 0:
+                self._progress_bar.setRange(0, 1000)
+            ratio = min(1.0, done / max(1, total))
+            self._progress_bar.setValue(int(round(ratio * 1000)))
         if fps > 0.1 and done < total:
             eta = (total - done) / fps
             self._track_msg_lbl.setText(

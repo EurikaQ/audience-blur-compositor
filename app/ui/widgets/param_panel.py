@@ -242,6 +242,11 @@ class ParamPanel(QFrame):
         self._hdr_chk.blockSignals(True)
         self._hdr_chk.setChecked(params.hdr_tonemap)
         self._hdr_chk.blockSignals(False)
+        r_idx = self._range_combo.findData(params.mask_range_mode)
+        if r_idx >= 0:
+            self._range_combo.blockSignals(True)
+            self._range_combo.setCurrentIndex(r_idx)
+            self._range_combo.blockSignals(False)
         c_idx = self._chroma_combo.findData(params.chroma_precision)
         if c_idx >= 0:
             self._chroma_combo.blockSignals(True)

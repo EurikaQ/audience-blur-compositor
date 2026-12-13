@@ -56,7 +56,17 @@ def parse_ffprobe_json(path: Path, data: Dict[str, Any]) -> MediaInfo:
     streams = data.get("streams") or []
     fmt = data.get("format") or {}
 
-    video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    video_stream = next(
+        (
+            s
+            for s in streams
+            if s.get("codec_type") == "video"
+            and not (s.get("disposition") or {}).get("attached_pic")
+        ),
+        None,
+    )
+    if video_stream is None:
+        video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
     if video_stream is None:
         raise ValueError(f"檔案中找不到視訊軌：{path.name}")
 

@@ -13,12 +13,21 @@ def _even(value: int, minimum: int = 2) -> int:
     return max(minimum, (value // 2) * 2)
 
 
-def build_hdr_to_sdr_chain(source_info: MediaInfo, enabled: bool = True) -> str:
-    """Return FFmpeg zscale+tonemap chain if source is HDR and auto tone-mapping is enabled."""
-    if not enabled or not source_info.video.is_hdr:
+def build_hdr_to_sdr_chain(
+    source_info: MediaInfo,
+    enabled: bool = True,
+    has_zscale: bool = True,
+) -> str:
+    """Return FFmpeg zscale+tonemap chain if source is genuine HDR (PQ/HLG) and zscale is available."""
+    if not enabled or not has_zscale or not source_info.video.is_hdr:
         return ""
     trc = source_info.video.color_transfer.lower()
-    tin = "arib-std-b67" if trc == "arib-std-b67" else "smpte2084"
+    if trc == "arib-std-b67":
+        tin = "arib-std-b67"
+    elif trc == "smpte2084":
+        tin = "smpte2084"
+    else:
+        return ""
     rin = "pc" if source_info.video.color_range.lower() == "pc" else "tv"
     return (
         f"zscale=pin=bt2020:min=bt2020nc:tin={tin}:rin={rin}:p=bt709:m=gbr:t=linear:r=pc:npl=100,"
@@ -84,7 +93,7 @@ def _build_mask_luma_chain(
         sigma = max(0.3, feather * 0.6)
         steps.append(f"gblur=sigma={sigma:.2f}:steps=2")
 
-    return "[1:v]" + ",".join(steps) + "[mask_y]"
+    return "[1:v:0]" + ",".join(steps) + "[mask_y]"
 
 
 def _build_mask_yuv_chains(
@@ -153,21 +162,22 @@ def build_composite_filtergraph(
     target_w: int = 0,
     target_h: int = 0,
     scale_ratio: float = 1.0,
+    has_zscale: bool = True,
 ) -> str:
-    """Build the core [0:v]+[1:v] -> [out_label] yuv420p composite filter_complex."""
+    """Build the core [0:v:0]+[1:v:0] -> [out_label] yuv420p composite filter_complex."""
     work_fmt = params.chroma_precision.value
     w = _even(target_w) if target_w > 0 else _even(source_info.video.effective_width)
     h = _even(target_h) if target_h > 0 else _even(source_info.video.effective_height)
 
     scale_flags = "bilinear" if scale_ratio < 0.99 else "lanczos"
     src_steps = [f"scale=w={w}:h={h}:flags={scale_flags}", "setsar=1"]
-    hdr_chain = build_hdr_to_sdr_chain(source_info, params.hdr_tonemap)
+    hdr_chain = build_hdr_to_sdr_chain(source_info, params.hdr_tonemap, has_zscale=has_zscale)
     if hdr_chain:
         src_steps.append(hdr_chain)
     src_steps.extend([f"format={work_fmt}", "split=2[fg][bg_src]"])
 
     chains: List[str] = [
-        "[0:v]" + ",".join(src_steps),
+        "[0:v:0]" + ",".join(src_steps),
         _build_background_chain(w, h, params, scale_ratio=scale_ratio),
         _build_mask_luma_chain(w, h, mask_info, params, scale_ratio=scale_ratio),
         *_build_mask_yuv_chains(w, h, work_fmt),
@@ -188,12 +198,13 @@ def build_preview_filtergraph(
     params: VisualParams,
     mode: PreviewMode,
     max_preview_edge: int = 0,
+    has_zscale: bool = True,
 ) -> Tuple[str, str]:
     """Build filter_complex for single-frame preview, downscaling BEFORE heavy filters."""
     src_w = _even(source_info.video.effective_width)
     src_h = _even(source_info.video.effective_height)
     pw, ph, ratio = _compute_preview_size(src_w, src_h, max_preview_edge)
-    hdr_chain = build_hdr_to_sdr_chain(source_info, params.hdr_tonemap)
+    hdr_chain = build_hdr_to_sdr_chain(source_info, params.hdr_tonemap, has_zscale=has_zscale)
     scale_flags = "bilinear" if ratio < 0.99 else "lanczos"
 
     if mode == PreviewMode.SOURCE:
@@ -201,7 +212,7 @@ def build_preview_filtergraph(
         if hdr_chain:
             steps.append(hdr_chain)
         steps.append("format=yuv420p")
-        return "[0:v]" + ",".join(steps) + "[prev_out]", "[prev_out]"
+        return "[0:v:0]" + ",".join(steps) + "[prev_out]", "[prev_out]"
 
     if mode == PreviewMode.MASK_ONLY:
         mask_chain = _build_mask_luma_chain(pw, ph, mask_info, params, scale_ratio=ratio)
@@ -214,7 +225,7 @@ def build_preview_filtergraph(
             src_steps.append(hdr_chain)
         src_steps.extend([f"format={work_fmt}", "split=2[fg][tint_src]"])
         chains = [
-            "[0:v]" + ",".join(src_steps),
+            "[0:v:0]" + ",".join(src_steps),
             "[tint_src]lut=u='clip(val*0.5+45,16,240)':v='clip(val*0.5+120,16,240)'[tinted]",
             _build_mask_luma_chain(pw, ph, mask_info, params, scale_ratio=ratio),
             *_build_mask_yuv_chains(pw, ph, work_fmt),
@@ -230,6 +241,7 @@ def build_preview_filtergraph(
         target_w=pw,
         target_h=ph,
         scale_ratio=ratio,
+        has_zscale=has_zscale,
     )
     return graph, "[prev_out]"
 

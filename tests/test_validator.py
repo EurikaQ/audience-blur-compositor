@@ -80,3 +80,19 @@ def test_progress_parser():
     assert abs(prog.progress_ratio - 0.5) < 1e-4
     assert abs(prog.fps - 120.5) < 1e-4
     assert prog.eta_sec is not None and abs(prog.eta_sec - 2.5) < 0.1
+
+
+def test_prober_skips_attached_pic_cover_art():
+    payload = _probe_payload(2160, 3840, 0, "60/1", "600")
+    cover_stream = {
+        "codec_type": "video",
+        "codec_name": "mjpeg",
+        "width": 300,
+        "height": 300,
+        "disposition": {"attached_pic": 1},
+    }
+    payload["streams"].insert(0, cover_stream)
+    info = parse_ffprobe_json(Path("with_cover.mp4"), payload)
+    assert info.video.coded_width == 2160
+    assert info.video.coded_height == 3840
+    assert info.video.codec_name == "h264"

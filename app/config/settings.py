@@ -18,10 +18,17 @@ class AppSettings:
     mask_expand: float = 0.0
     bg_dimming: float = 0.0
     bg_saturation: float = 0.0
+    mask_range_mode: str = "auto"
     hdr_tonemap: bool = True
     chroma_precision: str = "yuv420p"
+    ai_model_size: str = "facebook/sam2.1-hiera-small"
+    ai_fast_stride: bool = False
     export_preset: str = "x_4k60"
     x_codec: str = "h264_nvenc"
+    custom_codec: str = "h264_nvenc"
+    custom_cq: int = 19
+    custom_maxrate_mbps: int = 40
+    custom_scale_short_side: int = 0
     window_width: int = 1320
     window_height: int = 860
     window_maximized: bool = False

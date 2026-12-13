@@ -86,3 +86,14 @@ def test_i18n_keys_parity():
     base_keys = set(TRANSLATIONS["zh_TW"].keys())
     for lang in ("ja", "en"):
         assert set(TRANSLATIONS[lang].keys()) == base_keys
+
+
+def test_sanitize_fps_arg():
+    from app.core.ai_tracker import sanitize_fps_arg
+
+    assert sanitize_fps_arg(60.0, "60/1") == "60/1"
+    assert sanitize_fps_arg(59.9400599, "60000/1001") == "60000/1001"
+    # Huge VFR fraction (e.g. phone 59.96 fps) gets cleanly reduced with small denominator
+    vfr = sanitize_fps_arg(59.96, "19130000/319046")
+    num, den = (int(x) for x in vfr.split("/"))
+    assert den <= 1001 and abs((num / den) - 59.96) < 0.01

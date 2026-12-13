@@ -6,8 +6,9 @@ from pathlib import Path
 from typing import List, Optional
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QImage
+from PySide6.QtGui import QImage, QKeyEvent
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -20,9 +21,11 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSlider,
+    QSpinBox,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -45,7 +48,12 @@ from app.core.prober import probe_media
 from app.core.render_runner import RenderRunner
 from app.core.validator import ValidationMessage, validate_pair
 from app.models.media_info import MediaInfo, format_duration
-from app.models.project_params import ChromaPrecision, PreviewMode, VisualParams
+from app.models.project_params import (
+    ChromaPrecision,
+    MaskRangeMode,
+    PreviewMode,
+    VisualParams,
+)
 from app.models.render_job import RenderProgress
 from app.models.tracking import TrackPoint
 from app.ui.widgets.ai_track_panel import AiTrackPanel
@@ -323,6 +331,7 @@ class MainWindow(QMainWindow):
         self._canvas = PreviewCanvas()
         self._canvas.zoom_mode_changed.connect(self._on_canvas_zoom_changed)
         self._canvas.point_clicked.connect(self._on_canvas_point_clicked)
+        self._canvas.point_delete_requested.connect(self._on_canvas_point_deleted)
         left_layout.addWidget(self._canvas, 1)
 
         # Timeline bar
@@ -474,6 +483,10 @@ class MainWindow(QMainWindow):
             chroma = ChromaPrecision(self._settings.chroma_precision)
         except ValueError:
             chroma = ChromaPrecision.YUV420
+        try:
+            mask_range = MaskRangeMode(self._settings.mask_range_mode)
+        except ValueError:
+            mask_range = MaskRangeMode.AUTO
         self._param_panel.set_params(
             VisualParams(
                 blur_strength=self._settings.blur_strength,
@@ -481,14 +494,22 @@ class MainWindow(QMainWindow):
                 mask_expand=self._settings.mask_expand,
                 bg_dimming=self._settings.bg_dimming,
                 bg_saturation=self._settings.bg_saturation,
+                mask_range_mode=mask_range,
                 hdr_tonemap=self._settings.hdr_tonemap,
                 chroma_precision=chroma,
             )
         )
+        self._ai_panel.set_model_size(self._settings.ai_model_size)
+        self._ai_panel.set_fast_stride(self._settings.ai_fast_stride)
         if self._settings.last_output_dir:
             self._export_panel.set_output_dir(self._settings.last_output_dir)
         self._export_panel.set_saved_preset(
-            self._settings.export_preset, self._settings.x_codec
+            self._settings.export_preset,
+            self._settings.x_codec,
+            custom_codec_val=self._settings.custom_codec,
+            custom_cq=self._settings.custom_cq,
+            custom_maxrate_mbps=self._settings.custom_maxrate_mbps,
+            custom_scale_short_side=self._settings.custom_scale_short_side,
         )
 
     def _save_current_settings(self) -> None:
@@ -500,10 +521,17 @@ class MainWindow(QMainWindow):
         self._settings.mask_expand = vp.mask_expand
         self._settings.bg_dimming = vp.bg_dimming
         self._settings.bg_saturation = vp.bg_saturation
+        self._settings.mask_range_mode = vp.mask_range_mode.value
         self._settings.hdr_tonemap = vp.hdr_tonemap
         self._settings.chroma_precision = vp.chroma_precision.value
+        self._settings.ai_model_size = self._ai_panel.selected_model_size().value
+        self._settings.ai_fast_stride = self._ai_panel.is_fast_stride()
         self._settings.export_preset = ep.preset.value
         self._settings.x_codec = ep.x_codec.value
+        self._settings.custom_codec = ep.custom_codec.value
+        self._settings.custom_cq = ep.custom_cq
+        self._settings.custom_maxrate_mbps = ep.custom_maxrate_mbps
+        self._settings.custom_scale_short_side = ep.custom_scale_short_side
         if ep.output_dir:
             self._settings.last_output_dir = ep.output_dir
         self._settings.window_maximized = self.isMaximized()
@@ -710,10 +738,17 @@ class MainWindow(QMainWindow):
             self._banner_layout.addWidget(lbl)
 
     def _set_busy_lock(self, busy: bool) -> None:
-        """Prevent loading new videos or changing FFmpeg paths during AI tracking / rendering."""
+        """Prevent loading new videos, scrubbing timeline, or changing settings during AI tracking / rendering."""
         self._source_card.setEnabled(not busy)
         self._mask_card.setEnabled(not busy)
         self._settings_btn.setEnabled(not busy)
+        self._lang_combo.setEnabled(not busy)
+        has_src = self._source_info is not None
+        self._timeline_slider.setEnabled(has_src and not busy)
+        self._step_back_btn.setEnabled(has_src and not busy)
+        self._step_prev_f_btn.setEnabled(has_src and not busy)
+        self._step_next_f_btn.setEnabled(has_src and not busy)
+        self._step_fwd_btn.setEnabled(has_src and not busy)
 
     def _update_ready_state(self) -> None:
         busy = self._render_runner.is_running or self._ai_tracking_active
@@ -743,6 +778,8 @@ class MainWindow(QMainWindow):
             vp,
             ep,
             hw_backend=self._env.hw_backend,
+            hevc_bframes_ok=self._env.hevc_bframes_ok,
+            has_zscale=self._env.has_zscale,
         )
         self._export_panel.set_output_preview(out_paths)
         self._log_drawer.set_command_preview(_format_cli(cmd))
@@ -790,6 +827,61 @@ class MainWindow(QMainWindow):
     def _on_zoom100_clicked(self) -> None:
         self._canvas.set_actual_size_mode()
 
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        """Convenient shortcuts for timeline stepping, undo point, and quick Composite/Source toggle."""
+        focused = QApplication.focusWidget()
+        if isinstance(focused, (QLineEdit, QSpinBox, QPlainTextEdit)):
+            super().keyPressEvent(event)
+            return
+
+        busy = self._render_runner.is_running or self._ai_tracking_active
+        key = event.key()
+        mods = event.modifiers()
+
+        if not busy and self._source_info is not None:
+            if key == Qt.Key.Key_Left:
+                if mods & Qt.KeyboardModifier.ShiftModifier:
+                    self._step_timeline(-1.0)
+                else:
+                    self._step_frames(-1)
+                event.accept()
+                return
+            if key == Qt.Key.Key_Right:
+                if mods & Qt.KeyboardModifier.ShiftModifier:
+                    self._step_timeline(1.0)
+                else:
+                    self._step_frames(1)
+                event.accept()
+                return
+            if (
+                key == Qt.Key.Key_Z
+                and (mods & Qt.KeyboardModifier.ControlModifier)
+                and self._ai_panel.is_mark_mode()
+                and self._track_points
+            ):
+                self._undo_last_point()
+                event.accept()
+                return
+            if key == Qt.Key.Key_Space and not mods:
+                new_mode = (
+                    PreviewMode.SOURCE
+                    if self._preview_mode == PreviewMode.COMPOSITE
+                    else PreviewMode.COMPOSITE
+                )
+                target_idx = 1 if new_mode == PreviewMode.SOURCE else 0
+                buttons = self._mode_group.buttons()
+                if target_idx < len(buttons):
+                    buttons[target_idx].setChecked(True)
+                self._set_preview_mode(new_mode)
+                event.accept()
+                return
+
+        super().keyPressEvent(event)
+
+    def _needs_native_preview(self) -> bool:
+        """Only render full native 4K preview when zoomed in (>= 50%); keep fast 1280px when zoomed out."""
+        return (not self._canvas.is_fit_mode) and (self._canvas.display_scale >= 0.5)
+
     def _on_canvas_zoom_changed(self, is_zoomed: bool) -> None:
         self._zoom100_btn.blockSignals(True)
         self._fit_btn.blockSignals(True)
@@ -797,8 +889,8 @@ class MainWindow(QMainWindow):
         self._fit_btn.setChecked(not is_zoomed)
         self._zoom100_btn.blockSignals(False)
         self._fit_btn.blockSignals(False)
-        # Upgrade preview image to native 4K when zooming in for crisp hair-edge inspection
-        if is_zoomed:
+        # Upgrade preview image to native 4K only when genuinely zoomed in (>= 50%)
+        if self._needs_native_preview():
             self._schedule_preview(immediate=True)
 
     def _on_visual_params_changed(self) -> None:
@@ -854,23 +946,30 @@ class MainWindow(QMainWindow):
             self._preview_debounce.start()
 
     def _trigger_preview_now(self) -> None:
-        if not self._env.ffmpeg_path or not self._source_info:
+        if (
+            not self._env.ffmpeg_path
+            or not self._source_info
+            or self._ai_tracking_active
+            or self._render_runner.is_running
+        ):
             return
+        native_hi_res = self._needs_native_preview()
         # When in AI mark mode OR when no matte is loaded yet, render clean source frame
         if self._ai_panel.is_mark_mode() or self._mask_info is None:
-            max_edge = 1280 if self._ai_panel.is_mark_mode() else (1600 if self._canvas.is_fit_mode else 0)
+            max_edge = 1280 if self._ai_panel.is_mark_mode() else (0 if native_hi_res else 1600)
             cmd = build_source_frame_command(
                 ffmpeg_path=self._env.ffmpeg_path,
                 source_info=self._source_info,
                 timestamp_sec=self._current_timestamp(),
                 max_preview_edge=max_edge,
                 hdr_tonemap=self._param_panel.get_params().hdr_tonemap,
+                has_zscale=self._env.has_zscale,
             )
             self._preview_engine.request_preview(cmd)
             return
 
-        # Fast 1280px max-edge in Fit mode (9x faster than 4K); full native 4K in 100% mode
-        max_edge = 1280 if self._canvas.is_fit_mode else 0
+        # Fast 1280px max-edge in Fit/zoomed-out view (~9x faster than 4K); full native 4K when zoomed >= 50%
+        max_edge = 0 if native_hi_res else 1280
         cmd = build_preview_command(
             ffmpeg_path=self._env.ffmpeg_path,
             source_info=self._source_info,
@@ -879,6 +978,7 @@ class MainWindow(QMainWindow):
             timestamp_sec=self._current_timestamp(),
             mode=self._preview_mode,
             max_preview_edge=max_edge,
+            has_zscale=self._env.has_zscale,
         )
         self._preview_engine.request_preview(cmd)
 
@@ -891,8 +991,8 @@ class MainWindow(QMainWindow):
             self._live_src_frame = image
         self._canvas.set_image(image, badge_text=f"{res_note} · {elapsed_ms:.0f} ms")
         self._preview_info_lbl.setText(tr("preview_elapsed", ms=elapsed_ms))
-        # If in mark mode and current frame already has points, refresh SAM 2.1 overlay
-        if self._ai_panel.is_mark_mode():
+        # If in mark mode (and not currently full-tracking), refresh SAM 2.1 overlay
+        if self._ai_panel.is_mark_mode() and not self._ai_tracking_active:
             f_idx = self._current_frame_idx()
             pts = [p for p in self._track_points if p.frame_idx == f_idx]
             if pts:
@@ -930,6 +1030,16 @@ class MainWindow(QMainWindow):
         self._sync_points_ui()
         self._request_ai_single_mask()
 
+    def _on_canvas_point_deleted(self, pt: TrackPoint) -> None:
+        if self._ai_tracking_active:
+            return
+        try:
+            self._track_points.remove(pt)
+        except ValueError:
+            return
+        self._sync_points_ui()
+        self._request_ai_single_mask()
+
     def _undo_last_point(self) -> None:
         if not self._track_points:
             return
@@ -963,6 +1073,7 @@ class MainWindow(QMainWindow):
         self._live_sam_mask = None
         self._live_sam_frame_idx = -1
         self._canvas.set_ai_mask_grayscale(None)
+        self._ai_panel.reset_objects()
         if self._live_src_frame is not None:
             self._canvas.set_image(self._live_src_frame)
         self._sync_points_ui()
@@ -1047,6 +1158,7 @@ class MainWindow(QMainWindow):
         matte_path = out_dir / f"{self._source_info.path.stem}_sam2_matte.mp4"
 
         self._ai_tracking_active = True
+        self._preview_engine.cancel()
         self._ai_panel.set_running(True)
         self._ai_panel.set_status_message(
             tr("ai_loading_model", name=self._ai_panel.selected_model_size().name)
@@ -1063,6 +1175,8 @@ class MainWindow(QMainWindow):
             model_size=self._ai_panel.selected_model_size(),
             hw_backend=self._env.hw_backend,
             hdr_tonemap=self._param_panel.get_params().hdr_tonemap,
+            has_zscale=self._env.has_zscale,
+            frame_stride=2 if self._ai_panel.is_fast_stride() else 1,
         )
 
     def _on_ai_track_progress(self, done: int, total: int, fps: float, msg: str) -> None:
@@ -1139,6 +1253,8 @@ class MainWindow(QMainWindow):
             vp,
             ep,
             hw_backend=self._env.hw_backend,
+            hevc_bframes_ok=self._env.hevc_bframes_ok,
+            has_zscale=self._env.has_zscale,
         )
         self._last_output_paths = out_paths
         self._log_drawer.clear_log()

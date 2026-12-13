@@ -51,26 +51,36 @@ class PreviewEngine(QObject):
         proc.start(cmd[0], cmd[1:])
 
     def _on_stdout(self) -> None:
-        if self._process is not None:
+        if self._process is not None and self.sender() is self._process:
             self._stdout_buf.extend(bytes(self._process.readAllStandardOutput()))
 
     def _on_stderr(self) -> None:
-        if self._process is not None:
+        if self._process is not None and self.sender() is self._process:
             self._stderr_buf.extend(bytes(self._process.readAllStandardError()))
 
-    def _on_error(self, _err: QProcess.ProcessError) -> None:
-        # Handled in _on_finished unless process failed to start
-        if self._process is not None and self._process.state() == QProcess.ProcessState.NotRunning:
-            if self._pending_cmd is not None:
-                nxt = self._pending_cmd
-                self._launch(nxt)
-                return
-            self.preview_failed.emit(f"無法啟動 FFmpeg 預覽：{self._process.errorString()}")
+    def _on_error(self, err: QProcess.ProcessError) -> None:
+        # Only handle FailedToStart here; other errors (e.g. Crashed after kill()) fire _on_finished
+        if self._process is None or self.sender() is not self._process:
+            return
+        if err != QProcess.ProcessError.FailedToStart:
+            return
+        if self._pending_cmd is not None:
+            nxt = self._pending_cmd
+            self._launch(nxt)
+            return
+        self.preview_failed.emit(f"無法啟動 FFmpeg 預覽：{self._process.errorString()}")
 
     def _on_finished(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
-        if self._process is not None:
-            self._stdout_buf.extend(bytes(self._process.readAllStandardOutput()))
-            self._stderr_buf.extend(bytes(self._process.readAllStandardError()))
+        proc = self.sender()
+        if proc is not self._process:
+            if isinstance(proc, QProcess):
+                proc.deleteLater()
+            return
+
+        self._stdout_buf.extend(bytes(self._process.readAllStandardOutput()))
+        self._stderr_buf.extend(bytes(self._process.readAllStandardError()))
+        self._process.deleteLater()
+        self._process = None
 
         # If a newer request superseded this one, immediately run it
         if self._pending_cmd is not None:

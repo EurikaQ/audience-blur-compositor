@@ -81,7 +81,7 @@ class _Sam2Worker(QObject):
         except Exception as exc:
             self.single_mask_failed.emit(str(exc))
 
-    @Slot(str, object, list, str, object, str, bool)
+    @Slot(str, object, list, str, object, str, bool, bool, int)
     def run_full_tracking(
         self,
         ffmpeg_path: str,
@@ -91,6 +91,8 @@ class _Sam2Worker(QObject):
         model_size: Sam2ModelSize,
         hw_backend: str,
         hdr_tonemap: bool,
+        has_zscale: bool,
+        frame_stride: int,
     ) -> None:
         self._cancel_event.clear()
         try:
@@ -102,6 +104,8 @@ class _Sam2Worker(QObject):
                 model_size=model_size,
                 hw_backend=hw_backend,
                 hdr_tonemap=hdr_tonemap,
+                has_zscale=has_zscale,
+                frame_stride=frame_stride,
                 progress_cb=self.track_progress.emit,
                 cancel_check=self._cancel_event.is_set,
             )
@@ -117,7 +121,7 @@ class AiTrackingController(QObject):
     """Owns a persistent background QThread keeping SAM 2.1 warm in VRAM."""
 
     _sig_single = Signal(QImage, list, int, object, int)
-    _sig_track = Signal(str, object, list, str, object, str, bool)
+    _sig_track = Signal(str, object, list, str, object, str, bool, bool, int)
 
     status_changed = Signal(str)
     single_mask_ready = Signal(QImage, int)
@@ -165,6 +169,8 @@ class AiTrackingController(QObject):
         model_size: Sam2ModelSize,
         hw_backend: str,
         hdr_tonemap: bool = True,
+        has_zscale: bool = True,
+        frame_stride: int = 1,
     ) -> None:
         self._sig_track.emit(
             ffmpeg_path,
@@ -174,6 +180,8 @@ class AiTrackingController(QObject):
             model_size,
             hw_backend,
             hdr_tonemap,
+            has_zscale,
+            frame_stride,
         )
 
     def cancel_tracking(self) -> None:

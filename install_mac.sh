@@ -28,6 +28,8 @@ echo "[OK] Found $($PYTHON_BIN --version)"
 # 2. Check FFmpeg (install via Homebrew if missing)
 if [ -f "bin/ffmpeg" ]; then
     echo "[OK] Found bundled bin/ffmpeg"
+elif [ -f "ffmpeg" ]; then
+    echo "[OK] Found local ./ffmpeg in project folder"
 elif command -v ffmpeg >/dev/null 2>&1 || [ -f "/opt/homebrew/bin/ffmpeg" ] || [ -f "/usr/local/bin/ffmpeg" ]; then
     echo "[OK] Found FFmpeg"
 else

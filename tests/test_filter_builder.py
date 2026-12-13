@@ -147,3 +147,69 @@ def test_macos_videotoolbox_and_cpu_fallback_encoders():
     assert "libx265" in cpu_str
     assert "libx264" in cpu_str
     assert "-tag:v hvc1" in cpu_str
+
+
+def test_hevc_nvenc_disables_bframes_on_pascal_gpus():
+    src = _make_media("concert.mov", 2160, 3840)
+    mask = _make_media("matte.mp4", 2160, 3840, audio_codec=None)
+    vp = VisualParams()
+    ep = ExportParams(preset=ExportPresetId.X_4K60, x_codec=VideoCodec.HEVC_NVENC)
+
+    cmd, _ = build_render_command(
+        "ffmpeg", src, mask, vp, ep, hw_backend="nvenc", hevc_bframes_ok=False
+    )
+    joined = " ".join(cmd)
+    assert "-c:v hevc_nvenc" in joined
+    assert "-bf 0" in joined
+    assert "-bf 3" not in joined
+
+
+def test_hdr_chain_skips_bt2020_sdr_and_missing_zscale():
+    from app.core.filter_builder import build_hdr_to_sdr_chain
+
+    # BT.2020 primaries with bt709 transfer (SDR wide-gamut) must NOT be tone-mapped as PQ
+    bt2020_sdr = MediaInfo(
+        path=Path("D:/footage/sdr2020.mp4"),
+        format_name="mp4",
+        duration=10.0,
+        size_bytes=100,
+        video=VideoStreamInfo(
+            codec_name="hevc",
+            coded_width=2160,
+            coded_height=3840,
+            rotation=0,
+            fps=60.0,
+            fps_str="60/1",
+            frame_count=600,
+            duration=10.0,
+            color_primaries="bt2020",
+            color_space="bt2020nc",
+            color_transfer="bt709",
+        ),
+    )
+    assert bt2020_sdr.video.is_hdr is False
+    assert build_hdr_to_sdr_chain(bt2020_sdr, enabled=True, has_zscale=True) == ""
+
+    # Genuine HLG HDR produces zscale chain only when has_zscale=True
+    hlg = MediaInfo(
+        path=Path("D:/footage/hlg.mp4"),
+        format_name="mp4",
+        duration=10.0,
+        size_bytes=100,
+        video=VideoStreamInfo(
+            codec_name="hevc",
+            coded_width=2160,
+            coded_height=3840,
+            rotation=0,
+            fps=60.0,
+            fps_str="60/1",
+            frame_count=600,
+            duration=10.0,
+            color_primaries="bt2020",
+            color_space="bt2020nc",
+            color_transfer="arib-std-b67",
+        ),
+    )
+    assert hlg.video.is_hdr is True
+    assert "tin=arib-std-b67" in build_hdr_to_sdr_chain(hlg, enabled=True, has_zscale=True)
+    assert build_hdr_to_sdr_chain(hlg, enabled=True, has_zscale=False) == ""

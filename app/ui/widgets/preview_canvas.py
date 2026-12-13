@@ -30,6 +30,7 @@ class PreviewCanvas(QWidget):
 
     zoom_mode_changed = Signal(bool)           # True when 1:1 / zoomed-in detail inspection is active
     point_clicked = Signal(float, float, int)  # x_norm, y_norm, label (1=pos, 0=neg)
+    point_delete_requested = Signal(object)    # TrackPoint to remove
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -56,6 +57,11 @@ class PreviewCanvas(QWidget):
     @property
     def is_fit_mode(self) -> bool:
         return self._fit_mode
+
+    @property
+    def display_scale(self) -> float:
+        """Current rendered scale ratio relative to the displayed image."""
+        return self._compute_fit_scale() if self._fit_mode else self._zoom
 
     @property
     def current_image(self) -> Optional[QImage]:
@@ -184,6 +190,27 @@ class PreviewCanvas(QWidget):
             if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
                 rect = self._current_target_rect()
                 if rect is not None and rect.contains(event.position()):
+                    # Alt + Left-click near an existing control point deletes that specific point
+                    if (
+                        event.button() == Qt.MouseButton.LeftButton
+                        and (event.modifiers() & Qt.KeyboardModifier.AltModifier)
+                        and self._frame_points
+                    ):
+                        best_pt = None
+                        best_dist2 = 14.0 * 14.0
+                        ex, ey = event.position().x(), event.position().y()
+                        for pt in self._frame_points:
+                            px = rect.left() + pt.x_norm * rect.width()
+                            py = rect.top() + pt.y_norm * rect.height()
+                            d2 = (ex - px) ** 2 + (ey - py) ** 2
+                            if d2 <= best_dist2:
+                                best_dist2 = d2
+                                best_pt = pt
+                        if best_pt is not None:
+                            self.point_delete_requested.emit(best_pt)
+                            event.accept()
+                            return
+
                     x_norm = (event.position().x() - rect.left()) / rect.width()
                     y_norm = (event.position().y() - rect.top()) / rect.height()
                     x_norm = max(0.0, min(1.0, x_norm))

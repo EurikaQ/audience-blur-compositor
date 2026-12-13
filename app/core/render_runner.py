@@ -138,7 +138,7 @@ class RenderRunner(QObject):
         self._process.kill()
 
     def _on_stdout(self) -> None:
-        if self._process is None:
+        if self._process is None or (self.sender() is not None and self.sender() is not self._process):
             return
         chunk = bytes(self._process.readAllStandardOutput()).decode("utf-8", errors="replace")
         text = self._stdout_partial + chunk
@@ -165,7 +165,7 @@ class RenderRunner(QObject):
                 self._progress_kv.clear()
 
     def _on_stderr(self) -> None:
-        if self._process is None:
+        if self._process is None or (self.sender() is not None and self.sender() is not self._process):
             return
         chunk = bytes(self._process.readAllStandardError()).decode("utf-8", errors="replace")
         text = self._stderr_partial + chunk
@@ -182,17 +182,25 @@ class RenderRunner(QObject):
                     self._stderr_tail.pop(0)
                 self.log_line.emit(cleaned)
 
-    def _on_error(self, _err: QProcess.ProcessError) -> None:
-        if (
-            not self._cancelled
-            and self._process is not None
-            and self._process.state() == QProcess.ProcessState.NotRunning
-        ):
-            self.finished_error.emit(f"無法啟動 FFmpeg：{self._process.errorString()}")
+    def _on_error(self, err: QProcess.ProcessError) -> None:
+        if self._process is None or self.sender() is not self._process:
+            return
+        if not self._cancelled and err == QProcess.ProcessError.FailedToStart:
+            msg = f"無法啟動 FFmpeg：{self._process.errorString()}"
+            self._process.deleteLater()
+            self._process = None
+            self.finished_error.emit(msg)
 
     def _on_finished(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
+        proc = self.sender()
+        if proc is not self._process:
+            if isinstance(proc, QProcess):
+                proc.deleteLater()
+            return
         self._on_stdout()
         self._on_stderr()
+        self._process.deleteLater()
+        self._process = None
         elapsed = time.perf_counter() - self._started_at
 
         if self._cancelled:

@@ -262,7 +262,15 @@ class ExportPanel(QFrame):
     def set_output_dir(self, path: str) -> None:
         self._dir_edit.setText(path)
 
-    def set_saved_preset(self, preset_val: str, x_codec_val: str) -> None:
+    def set_saved_preset(
+        self,
+        preset_val: str,
+        x_codec_val: str,
+        custom_codec_val: str = "h264_nvenc",
+        custom_cq: int = 19,
+        custom_maxrate_mbps: int = 40,
+        custom_scale_short_side: int = 0,
+    ) -> None:
         try:
             p_idx = self._preset_combo.findData(ExportPresetId(preset_val))
             if p_idx >= 0:
@@ -275,6 +283,17 @@ class ExportPanel(QFrame):
                 self._x_codec_combo.setCurrentIndex(c_idx)
         except ValueError:
             pass
+        try:
+            cc_idx = self._custom_codec.findData(VideoCodec(custom_codec_val))
+            if cc_idx >= 0:
+                self._custom_codec.setCurrentIndex(cc_idx)
+        except ValueError:
+            pass
+        self._custom_cq.setValue(max(12, min(34, int(custom_cq))))
+        self._custom_maxrate.setValue(max(5, min(120, int(custom_maxrate_mbps))))
+        res_idx = self._custom_res.findData(int(custom_scale_short_side))
+        if res_idx >= 0:
+            self._custom_res.setCurrentIndex(res_idx)
 
     def set_output_preview(self, paths: List[Path]) -> None:
         self._last_preview_paths = list(paths)
@@ -294,6 +313,7 @@ class ExportPanel(QFrame):
         self._x_codec_combo.setEnabled(not running)
         self._custom_container.setEnabled(not running)
         self._dir_edit.setEnabled(not running)
+        self._browse_btn.setEnabled(not running)
         self._name_edit.setEnabled(not running)
         if running:
             self._progress_bar.setValue(0)

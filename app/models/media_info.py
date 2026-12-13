@@ -48,14 +48,9 @@ class VideoStreamInfo:
 
     @property
     def is_hdr(self) -> bool:
+        """True only for genuine HDR transfer functions (PQ / HLG), not BT.2020 SDR gamma."""
         trc = self.color_transfer.lower()
-        prim = self.color_primaries.lower()
-        cs = self.color_space.lower()
-        return (
-            trc in ("smpte2084", "arib-std-b67")
-            or prim == "bt2020"
-            or cs in ("bt2020nc", "bt2020c")
-        )
+        return trc in ("smpte2084", "arib-std-b67")
 
     @property
     def hdr_label(self) -> str:
@@ -64,8 +59,6 @@ class VideoStreamInfo:
             return "HLG HDR"
         if trc == "smpte2084":
             return "HDR10 (PQ)"
-        if self.is_hdr:
-            return "BT.2020 HDR"
         return ""
 
 

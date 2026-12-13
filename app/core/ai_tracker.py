@@ -1,9 +1,11 @@
+import gc
 import io
 import os
 import subprocess
 import threading
 import time
 from collections import defaultdict
+from fractions import Fraction
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -34,6 +36,29 @@ def check_ai_environment() -> Tuple[bool, str]:
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         return True, tr("ai_mps_ready")
     return True, tr("ai_cpu_mode")
+
+
+def sanitize_fps_arg(fps: float, fps_str: str = "") -> str:
+    """Return a clean rational framerate string safe for NVENC / MP4 muxers (bounded den <= 1001)."""
+    if fps_str and "/" in fps_str:
+        try:
+            num_s, den_s = fps_str.split("/", 1)
+            num, den = int(num_s), int(den_s)
+            if 0 < num <= 65535 and 0 < den <= 65535:
+                return f"{num}/{den}"
+        except ValueError:
+            pass
+    val = fps if fps > 0 else 60.0
+    # Snap common NTSC/integer rates cleanly, otherwise bound denominator to 1001
+    for target, label in (
+        (60000.0 / 1001.0, "60000/1001"),
+        (30000.0 / 1001.0, "30000/1001"),
+        (24000.0 / 1001.0, "24000/1001"),
+    ):
+        if abs(val - target) < 0.015:
+            return label
+    frac = Fraction(val).limit_denominator(1001)
+    return f"{frac.numerator}/{frac.denominator}"
 
 
 def compute_work_size(src_w: int, src_h: int, max_edge: int = 1024) -> Tuple[int, int]:
@@ -152,6 +177,7 @@ class Sam2TrackerEngine:
     def _release_device_cache(self) -> None:
         """Return freed GPU blocks to the allocator after a tracking pass."""
         try:
+            gc.collect()
             import torch
 
             if self._device == "cuda" and torch.cuda.is_available():
@@ -179,6 +205,8 @@ class Sam2TrackerEngine:
         if self._model is not None:
             del self._model
             self._model = None
+            self._processor = None
+            gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
@@ -326,8 +354,61 @@ class Sam2TrackerEngine:
         import torch
 
         inputs = self._processor(images=pil_rgb, device=self._device, return_tensors="pt")
-        if frame_points:
-            obj_ids, in_pts, in_lbls = _group_prompts_for_frame(frame_points, work_w, work_h)
+        pixel_frame = inputs.pixel_values[0].to(self._device, dtype=self._dtype)
+
+        existing_obj_ids = set(getattr(session, "_obj_id_to_idx", {}).keys())
+        neg_only_existing_objs = set()
+        if session_frame_idx > 0 and frame_points:
+            by_obj_labels: Dict[int, List[int]] = defaultdict(list)
+            for p in frame_points:
+                by_obj_labels[p.obj_id].append(p.label)
+            for oid, lbls in by_obj_labels.items():
+                if oid in existing_obj_ids and all(lbl == 0 for lbl in lbls):
+                    neg_only_existing_objs.add(oid)
+
+        effective_points = list(frame_points) if frame_points else []
+
+        if neg_only_existing_objs:
+            # Propagate temporal memory first so we know where the tracked object is on this frame,
+            # then inject its highest-confidence interior point as a positive anchor alongside the
+            # user's negative-only click(s) so SAM 2.1 refines the mask instead of collapsing it.
+            with torch.inference_mode():
+                pre_out = self._model(
+                    inference_session=session,
+                    frame_idx=session_frame_idx,
+                    frame=pixel_frame,
+                )
+                pre_masks = self._processor.post_process_masks(
+                    [pre_out.pred_masks],
+                    original_sizes=inputs.original_sizes,
+                    binarize=False,
+                )[0]
+
+            for oid in neg_only_existing_objs:
+                o_idx = session._obj_id_to_idx.get(oid)
+                if o_idx is None or o_idx >= pre_masks.shape[0]:
+                    continue
+                m = pre_masks[o_idx]
+                if m.ndim == 3:
+                    m = m[0]
+                max_val = float(m.max().item())
+                if max_val > 0.0:
+                    flat_idx = int(torch.argmax(m).item())
+                    mh, mw = m.shape[-2], m.shape[-1]
+                    py, px = divmod(flat_idx, mw)
+                    effective_points.append(
+                        TrackPoint(
+                            frame_idx=session_frame_idx,
+                            obj_id=oid,
+                            x_norm=(px + 0.5) / float(max(1, mw)),
+                            y_norm=(py + 0.5) / float(max(1, mh)),
+                            label=1,
+                        )
+                    )
+            del pre_masks, pre_out
+
+        if effective_points:
+            obj_ids, in_pts, in_lbls = _group_prompts_for_frame(effective_points, work_w, work_h)
             self._processor.add_inputs_to_inference_session(
                 inference_session=session,
                 frame_idx=session_frame_idx,
@@ -341,7 +422,7 @@ class Sam2TrackerEngine:
             out = self._model(
                 inference_session=session,
                 frame_idx=session_frame_idx,
-                frame=inputs.pixel_values[0].to(self._device, dtype=self._dtype),
+                frame=pixel_frame,
             )
             video_res_masks = self._processor.post_process_masks(
                 [out.pred_masks],
@@ -363,6 +444,8 @@ class Sam2TrackerEngine:
         model_size: Sam2ModelSize,
         hw_backend: str = "nvenc",
         hdr_tonemap: bool = True,
+        has_zscale: bool = True,
+        frame_stride: int = 1,
         work_max_edge: int = 1024,
         progress_cb: Optional[Callable[[int, int, float, str], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
@@ -382,19 +465,32 @@ class Sam2TrackerEngine:
         src_h = source_info.video.effective_height
         work_w, work_h = compute_work_size(src_w, src_h, max_edge=work_max_edge)
         total_frames = max(1, source_info.video.frame_count)
-        fps_arg = source_info.video.fps_str if "/" in source_info.video.fps_str else f"{source_info.video.fps:.6f}"
+        fps_arg = sanitize_fps_arg(source_info.video.fps, source_info.video.fps_str)
+        # Only use stride-2 fast tracking on high-fps (>= 45fps) footage
+        eff_stride = 2 if (frame_stride >= 2 and source_info.video.fps >= 45.0) else 1
 
         points_by_frame: Dict[int, List[TrackPoint]] = defaultdict(list)
+        first_frame_per_obj: Dict[int, int] = {}
         for p in points:
             clamped_idx = max(0, min(p.frame_idx, total_frames - 1))
             points_by_frame[clamped_idx].append(p)
+            if p.obj_id not in first_frame_per_obj or clamped_idx < first_frame_per_obj[p.obj_id]:
+                first_frame_per_obj[p.obj_id] = clamped_idx
 
         anchor_frame = min(points_by_frame.keys())
+        # Earliest frame by which every marked object has appeared at least once
+        bwd_start_frame = max(first_frame_per_obj.values())
         output_matte_path.parent.mkdir(parents=True, exist_ok=True)
+        # Write to a temporary .part file so cancelling/failing never deletes a previously generated matte
+        temp_matte_path = output_matte_path.with_name(
+            f"{output_matte_path.stem}.part{output_matte_path.suffix}"
+        )
 
         # Decoder: reads source in-place, auto-rotates, normalizes to CFR to prevent VFR drift
         dec_vf = [f"scale=w={work_w}:h={work_h}:flags=bilinear", "setsar=1"]
-        hdr_chain = build_hdr_to_sdr_chain(source_info, enabled=hdr_tonemap)
+        hdr_chain = build_hdr_to_sdr_chain(
+            source_info, enabled=hdr_tonemap, has_zscale=has_zscale
+        )
         if hdr_chain:
             dec_vf.append(hdr_chain)
         dec_cmd = [
@@ -403,6 +499,7 @@ class Sam2TrackerEngine:
             "-loglevel", "error",
             "-nostdin",
             "-i", str(source_info.path),
+            "-map", "0:v:0",
             "-vf", ",".join(dec_vf),
             "-fps_mode", "cfr",
             "-r", fps_arg,
@@ -448,7 +545,7 @@ class Sam2TrackerEngine:
         enc_cmd += [
             "-color_range", "pc",
             "-movflags", "+faststart",
-            str(output_matte_path),
+            str(temp_matte_path),
         ]
 
         frame_bytes = work_w * work_h * 3
@@ -466,13 +563,15 @@ class Sam2TrackerEngine:
         had_error = False
         bwd_session = None
         fwd_session = None
+        # Total work units include any overlap frames when objects start on different frames
+        total_work = total_frames + max(0, bwd_start_frame - anchor_frame)
 
         try:
-            # Step 1: If anchor_frame > 0, buffer frames 0..anchor_frame-1 as compact JPEGs
-            pre_frames_jpeg: List[bytes] = []
+            # Step 1: Buffer frames 0..bwd_start_frame as compact JPEGs when bwd_start_frame > 0
+            buffered_jpegs: List[bytes] = []
             anchor_img: Optional[Image.Image] = None
 
-            for f_idx in range(anchor_frame + 1):
+            for f_idx in range(bwd_start_frame + 1):
                 if cancel_check and cancel_check():
                     cancelled = True
                     break
@@ -480,13 +579,16 @@ class Sam2TrackerEngine:
                 if raw is None:
                     break
                 img = Image.frombytes("RGB", (work_w, work_h), raw)
-                if f_idx < anchor_frame:
+                if bwd_start_frame > 0:
                     buf = io.BytesIO()
                     img.save(buf, format="JPEG", quality=92)
-                    pre_frames_jpeg.append(buf.getvalue())
+                    buffered_jpegs.append(buf.getvalue())
                     if progress_cb and (f_idx % 15 == 0):
-                        progress_cb(0, total_frames, 0.0, tr("ai_prog_read_pre", cur=f_idx, tot=anchor_frame))
-                else:
+                        progress_cb(
+                            0, total_work, 0.0,
+                            tr("ai_prog_read_pre", cur=f_idx, tot=bwd_start_frame),
+                        )
+                if f_idx == anchor_frame:
                     anchor_img = img
 
             if cancelled:
@@ -499,47 +601,73 @@ class Sam2TrackerEngine:
                     f"FFmpeg 無法解碼影片影格（anchor={anchor_frame}）：{dec_err or 'EOF'}"
                 )
 
-            # Step 2: Backward pass (anchor_frame -> 0) if anchor_frame > 0
-            if anchor_frame > 0 and pre_frames_jpeg:
+            actual_bwd_start = (len(buffered_jpegs) - 1) if buffered_jpegs else 0
+            overlap_bwd_masks: Dict[int, np.ndarray] = {}
+
+            # Step 2: Backward pass (bwd_start_frame -> 0) if bwd_start_frame > 0
+            if actual_bwd_start > 0 and buffered_jpegs:
                 bwd_session = self._processor.init_video_session(
                     inference_device=self._device,
                     dtype=self._dtype,
                 )
-                # Seed backward session on anchor_img (session idx 0)
-                self._run_step(
-                    bwd_session, anchor_img, 0, points_by_frame.get(anchor_frame), work_w, work_h
+                seed_img = Image.open(io.BytesIO(buffered_jpegs[actual_bwd_start])).convert("RGB")
+                seed_pts = points_by_frame.get(actual_bwd_start)
+                if not seed_pts:
+                    # Fallback if video was shorter than bwd_start_frame
+                    seed_pts = points_by_frame.get(anchor_frame)
+                last_bwd_mask = self._run_step(
+                    bwd_session, seed_img, 0, seed_pts, work_w, work_h
                 )
 
-                # Track backwards from anchor_frame-1 down to 0
-                bwd_masks: List[bytes] = []
-                for step_i, jpeg_bytes in enumerate(reversed(pre_frames_jpeg), start=1):
+                bwd_pre_anchor: List[bytes] = []
+                bwd_sess_idx = 1
+                for step_i, f_idx in enumerate(range(actual_bwd_start - 1, -1, -1), start=1):
                     if cancel_check and cancel_check():
                         cancelled = True
                         break
-                    prev_img = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
-                    mask_u8 = self._run_step(bwd_session, prev_img, step_i, None, work_w, work_h)
-                    bwd_masks.append(mask_u8.tobytes())
+                    raw_f_pts = points_by_frame.get(f_idx)
+                    # Skip negative-only points for objects not yet initialized in backward pass
+                    f_pts: Optional[List[TrackPoint]] = None
+                    if raw_f_pts:
+                        known_bwd = set(getattr(bwd_session, "_obj_id_to_idx", {}).keys())
+                        pos_objs = {p.obj_id for p in raw_f_pts if p.label == 1}
+                        filtered = [p for p in raw_f_pts if (p.obj_id in known_bwd or p.obj_id in pos_objs)]
+                        f_pts = filtered or None
+                    should_infer = (eff_stride == 1) or (step_i % eff_stride == 0) or bool(f_pts)
+                    if should_infer:
+                        prev_img = Image.open(io.BytesIO(buffered_jpegs[f_idx])).convert("RGB")
+                        last_bwd_mask = self._run_step(
+                            bwd_session, prev_img, bwd_sess_idx, f_pts, work_w, work_h
+                        )
+                        bwd_sess_idx += 1
+
+                    if f_idx < anchor_frame:
+                        bwd_pre_anchor.append(last_bwd_mask.tobytes())
+                    else:
+                        # Overlap region (anchor_frame <= f_idx < actual_bwd_start):
+                        # merge with forward pass so late-marked objects also cover earlier frames
+                        overlap_bwd_masks[f_idx] = last_bwd_mask.copy()
+
                     processed += 1
-                    if progress_cb and (processed % 5 == 0 or processed == anchor_frame):
+                    if progress_cb and (processed % 5 == 0 or f_idx == 0):
                         elapsed = max(0.01, time.perf_counter() - t_start)
                         progress_cb(
                             processed,
-                            total_frames,
+                            total_work,
                             processed / elapsed,
-                            tr("ai_prog_bwd", cur=processed, tot=total_frames),
+                            tr("ai_prog_bwd", cur=processed, tot=total_work),
                         )
 
                 bwd_session = None
                 self._release_device_cache()
-                pre_frames_jpeg.clear()
 
                 if cancelled:
                     return None
 
                 # Write frames 0..anchor_frame-1 in chronological order to encoder
-                for raw_mask in reversed(bwd_masks):
+                for raw_mask in reversed(bwd_pre_anchor):
                     enc_proc.stdin.write(raw_mask)
-                bwd_masks.clear()
+                bwd_pre_anchor.clear()
 
             # Step 3: Forward streaming pass (anchor_frame -> end)
             fwd_session = self._processor.init_video_session(
@@ -547,47 +675,72 @@ class Sam2TrackerEngine:
                 dtype=self._dtype,
             )
 
-            # Process anchor frame (session idx 0)
             anchor_mask = self._run_step(
                 fwd_session, anchor_img, 0, points_by_frame.get(anchor_frame), work_w, work_h
             )
+            if anchor_frame in overlap_bwd_masks:
+                anchor_mask = np.maximum(anchor_mask, overlap_bwd_masks.pop(anchor_frame))
             enc_proc.stdin.write(anchor_mask.tobytes())
+            last_fwd_mask = anchor_mask
             processed += 1
 
-            # Stream remaining frames
+            # Stream remaining frames: first from buffered_jpegs (anchor+1..actual_bwd_start), then dec_proc
             cur_frame_idx = anchor_frame + 1
-            session_idx = 1
+            fwd_sess_idx = 1
+            fwd_step = 1
             while True:
                 if cancel_check and cancel_check():
                     cancelled = True
                     break
-                raw = _read_exact(dec_proc.stdout, frame_bytes)
-                if raw is None:
-                    break
-                img = Image.frombytes("RGB", (work_w, work_h), raw)
-                mask_u8 = self._run_step(
-                    fwd_session,
-                    img,
-                    session_idx,
-                    points_by_frame.get(cur_frame_idx),
-                    work_w,
-                    work_h,
-                )
-                enc_proc.stdin.write(mask_u8.tobytes())
+
+                if buffered_jpegs and cur_frame_idx <= actual_bwd_start:
+                    frame_jpeg = buffered_jpegs[cur_frame_idx]
+                    # Free JPEG slot as soon as consumed
+                    buffered_jpegs[cur_frame_idx] = b""
+                    img_loader = lambda b=frame_jpeg: Image.open(io.BytesIO(b)).convert("RGB")
+                else:
+                    if buffered_jpegs:
+                        buffered_jpegs.clear()
+                    raw = _read_exact(dec_proc.stdout, frame_bytes)
+                    if raw is None:
+                        break
+                    img_loader = lambda r=raw: Image.frombytes("RGB", (work_w, work_h), r)
+
+                f_pts = points_by_frame.get(cur_frame_idx)
+                should_infer = (eff_stride == 1) or (fwd_step % eff_stride == 0) or bool(f_pts)
+                if should_infer:
+                    img = img_loader()
+                    last_fwd_mask = self._run_step(
+                        fwd_session,
+                        img,
+                        fwd_sess_idx,
+                        f_pts,
+                        work_w,
+                        work_h,
+                    )
+                    fwd_sess_idx += 1
+
+                out_mask = last_fwd_mask
+                if cur_frame_idx in overlap_bwd_masks:
+                    out_mask = np.maximum(out_mask, overlap_bwd_masks.pop(cur_frame_idx))
+
+                enc_proc.stdin.write(out_mask.tobytes())
                 processed += 1
                 cur_frame_idx += 1
-                session_idx += 1
+                fwd_step += 1
 
-                if progress_cb and (processed % 5 == 0 or processed >= total_frames):
+                if progress_cb and (processed % 5 == 0 or processed >= total_work):
                     elapsed = max(0.01, time.perf_counter() - t_start)
                     progress_cb(
-                        min(processed, total_frames),
-                        total_frames,
+                        min(processed, total_work),
+                        total_work,
                         processed / elapsed,
-                        tr("ai_prog_fwd", cur=processed, tot=total_frames),
+                        tr("ai_prog_fwd", cur=processed, tot=total_work),
                     )
 
             fwd_session = None
+            buffered_jpegs.clear()
+            overlap_bwd_masks.clear()
             self._release_device_cache()
 
         except Exception:
@@ -620,14 +773,21 @@ class Sam2TrackerEngine:
 
         if cancelled:
             try:
-                if output_matte_path.exists():
-                    output_matte_path.unlink()
+                if temp_matte_path.exists():
+                    temp_matte_path.unlink()
             except Exception:
                 pass
             return None
 
         if enc_proc.returncode != 0:
+            try:
+                if temp_matte_path.exists():
+                    temp_matte_path.unlink()
+            except Exception:
+                pass
             err = "\n".join(enc_err_tail[-10:])
             raise RuntimeError(f"遮罩影片編碼失敗：{err or f'exit {enc_proc.returncode}'}")
 
+        # Atomically replace target matte only after complete encoding success
+        os.replace(temp_matte_path, output_matte_path)
         return output_matte_path

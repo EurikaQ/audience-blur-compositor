@@ -83,6 +83,10 @@ if exist "bin\ffmpeg.exe" (
     echo [OK] Found bundled bin\ffmpeg.exe
     goto :done
 )
+if exist "ffmpeg.exe" (
+    echo [OK] Found local ffmpeg.exe in project folder
+    goto :done
+)
 if exist "%LOCALAPPDATA%\Microsoft\WinGet\Links\ffmpeg.exe" (
     echo [OK] Found WinGet FFmpeg.
     goto :done

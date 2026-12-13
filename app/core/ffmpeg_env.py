@@ -16,7 +16,10 @@ class FFmpegEnvironment:
     has_h264_videotoolbox: bool = False
     has_hevc_videotoolbox: bool = False
     has_maskedmerge: bool = False
+    has_zscale: bool = True
     nvenc_runtime_ok: bool = False
+    hevc_nvenc_runtime_ok: bool = False
+    hevc_bframes_ok: bool = True
     videotoolbox_runtime_ok: bool = False
     nvenc_error: str = ""
     error: str = ""
@@ -136,32 +139,48 @@ def detect_ffmpeg_environment(
         flt_res = _run_hidden([ffmpeg_path, "-hide_banner", "-filters"])
         flt_text = flt_res.stdout or ""
         has_maskedmerge = "maskedmerge" in flt_text
+        has_zscale = "zscale" in flt_text
 
-        def _probe_encoder(codec: str) -> tuple[bool, str]:
-            res = _run_hidden(
-                [
-                    ffmpeg_path,
-                    "-hide_banner",
-                    "-loglevel", "error",
-                    "-f", "lavfi",
-                    "-i", "color=c=black:s=256x256:r=30:d=0.05",
-                    "-frames:v", "1",
-                    "-c:v", codec,
-                    "-f", "null",
-                    "-",
-                ],
-                timeout=10.0,
-            )
+        def _probe_encoder(codec: str, extra_args: Optional[list[str]] = None) -> tuple[bool, str]:
+            cmd = [
+                ffmpeg_path,
+                "-hide_banner",
+                "-loglevel", "error",
+                "-f", "lavfi",
+                "-i", "color=c=black:s=256x256:r=30:d=0.1",
+                "-frames:v", "3",
+                "-c:v", codec,
+            ]
+            if extra_args:
+                cmd.extend(extra_args)
+            cmd.extend(["-f", "null", "-"])
+            res = _run_hidden(cmd, timeout=10.0)
             if res.returncode == 0:
                 return True, ""
             lines = [ln.strip() for ln in (res.stderr or "").splitlines() if ln.strip()]
             return False, "\n".join(lines[:3]) or f"{codec} 執行測試失敗"
 
         nvenc_runtime_ok = False
+        hevc_nvenc_runtime_ok = False
+        hevc_bframes_ok = True
         nvenc_error = ""
-        if has_h264_nvenc or has_hevc_nvenc:
-            probe_codec = "h264_nvenc" if has_h264_nvenc else "hevc_nvenc"
-            nvenc_runtime_ok, nvenc_error = _probe_encoder(probe_codec)
+        if has_h264_nvenc:
+            nvenc_runtime_ok, nvenc_error = _probe_encoder("h264_nvenc")
+        if has_hevc_nvenc:
+            # Probe HEVC NVENC with B-frames first (fails on Pascal GTX 10-series / GTX 1650)
+            hevc_bf_ok, hevc_err = _probe_encoder("hevc_nvenc", ["-bf", "3"])
+            if hevc_bf_ok:
+                hevc_nvenc_runtime_ok = True
+                hevc_bframes_ok = True
+            else:
+                hevc_no_bf_ok, hevc_err2 = _probe_encoder("hevc_nvenc", ["-bf", "0"])
+                if hevc_no_bf_ok:
+                    hevc_nvenc_runtime_ok = True
+                    hevc_bframes_ok = False
+                elif not nvenc_runtime_ok:
+                    nvenc_error = nvenc_error or hevc_err2 or hevc_err
+        if not nvenc_runtime_ok and hevc_nvenc_runtime_ok:
+            nvenc_runtime_ok = True
 
         vt_runtime_ok = False
         if sys.platform == "darwin" and (has_h264_vt or has_hevc_vt):
@@ -177,7 +196,10 @@ def detect_ffmpeg_environment(
             has_h264_videotoolbox=has_h264_vt,
             has_hevc_videotoolbox=has_hevc_vt,
             has_maskedmerge=has_maskedmerge,
+            has_zscale=has_zscale,
             nvenc_runtime_ok=nvenc_runtime_ok,
+            hevc_nvenc_runtime_ok=hevc_nvenc_runtime_ok,
+            hevc_bframes_ok=hevc_bframes_ok,
             videotoolbox_runtime_ok=vt_runtime_ok,
             nvenc_error=nvenc_error,
             error="" if has_maskedmerge else "FFmpeg 缺少 maskedmerge 濾鏡。",
